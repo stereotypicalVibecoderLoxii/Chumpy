@@ -1,0 +1,29 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "chumpy-linux"
+version = "0.11.0"
+description = "Linux/Wayland port of Chumpy Xray client with Material 3 Expressive UI"
+readme = "README.md"
+license = { text = "MIT" }
+requires-python = ">=3.11"
+dependencies = [
+    "PySide6>=6.8",
+    "aiohttp>=3.9",
+    "PySocks>=1.7",
+    "Pillow>=10.0",
+    "PyYAML>=6.0",
+    "qrcode>=7.4",
+    "requests>=2.31",
+]
+
+[project.scripts]
+chumpy = "chumpy_linux.app:main"
+chumpyctl = "chumpy_linux.cli:main"
+chumpyd = "chumpy_linux.core.daemon:main"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]

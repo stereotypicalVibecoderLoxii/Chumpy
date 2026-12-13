@@ -1,0 +1,87 @@
+"""Tests for StatsTracker, LogRing, QR generation/decoding, and live SOCKS5 probing."""
+
+import http.server
+import socket
+import subprocess
+import threading
+import time
+from pathlib import Path
+
+from chumpy_linux.core.latency import find_free_ports, probe_via_socks5
+from chumpy_linux.core.wayland import decode_qr_from_image, generate_qr_png
+from chumpy_linux.core.xray_stats import LogRing, StatsTracker
+
+
+def test_stats_tracker_deltas_and_loss_warning():
+    tracker = StatsTracker()
+    t0 = 1_700_000_000_000
+    tracker.reset_for_connect(t0)
+    rx_d, tx_d = tracker.ingest_cumulative(1024, 512, t0 + 1000)
+    assert (rx_d, tx_d) == (1024, 512)
+    assert tracker.session_rx == 1024
+    assert tracker.session_tx == 512
+
+    # Simulated core restart resetting counters.
+    rx_d2, tx_d2 = tracker.ingest_cumulative(200, 100, t0 + 2000)
+    assert (rx_d2, tx_d2) == (200, 100)
+    assert tracker.session_rx == 1224
+
+    tracker.record_probe(True, t0 + 15_000)
+    tracker.record_probe(False, t0 + 30_000)
+    loss = tracker.recent_loss_percent(t0 + 30_000)
+    assert loss is not None and loss >= 50.0
+
+
+def test_log_ring_truncates_capacity():
+    ring = LogRing(max_lines=3)
+    for i in range(5):
+        ring.append(f"line-{i}\n")
+    assert ring.text() == "line-2\nline-3\nline-4"
+
+
+def test_qr_roundtrip(tmp_path):
+    qr_path = generate_qr_png("vless://test@example.com:443#Demo", tmp_path / "qr.png")
+    assert qr_path.is_file()
+    decoded = decode_qr_from_image(qr_path)
+    assert decoded == "vless://test@example.com:443#Demo"
+
+
+def test_local_socks_probe_against_xray(tmp_path):
+    xray_bin = Path(__file__).resolve().parent.parent / "bin" / "xray"
+    if not xray_bin.is_file():
+        return
+
+    class _Handler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            self.send_response(204)
+            self.end_headers()
+
+        def log_message(self, fmt, *args):
+            pass
+
+    srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+    srv_port = srv.server_address[1]
+    t = threading.Thread(target=srv.serve_forever, daemon=True)
+    t.start()
+
+    socks_port = find_free_ports(1)[0]
+    cfg = tmp_path / "socks.json"
+    cfg.write_text(
+        f'{{"inbounds":[{{"tag":"s","listen":"127.0.0.1","port":{socks_port},"protocol":"socks","settings":{{"auth":"noauth"}}}}],"outbounds":[{{"tag":"d","protocol":"freedom"}}]}}'
+    )
+    proc = subprocess.Popen([str(xray_bin), "run", "-c", str(cfg)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    try:
+        deadline = time.monotonic() + 2.0
+        while time.monotonic() < deadline:
+            try:
+                with socket.create_connection(("127.0.0.1", socks_port), timeout=0.1):
+                    break
+            except OSError:
+                time.sleep(0.05)
+        ms = probe_via_socks5(socks_port, f"http://127.0.0.1:{srv_port}/generate_204", timeout=3.0)
+        assert ms is not None and ms >= 1
+    finally:
+        proc.terminate()
+        proc.wait(timeout=2)
+        srv.shutdown()
+        srv.server_close()

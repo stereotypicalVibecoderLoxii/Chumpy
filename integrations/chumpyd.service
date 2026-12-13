@@ -1,0 +1,16 @@
+[Unit]
+Description=Chumpy Privileged TUN Daemon (Xray-core)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/python3 -m chumpy_linux.core.daemon --socket /run/chumpy/chumpyd.sock
+Environment=PYTHONPATH=__CHUMPY_DIR__
+RuntimeDirectory=chumpy
+RuntimeDirectoryMode=0755
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target

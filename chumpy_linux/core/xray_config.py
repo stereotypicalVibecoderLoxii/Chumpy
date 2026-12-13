@@ -1,0 +1,684 @@
+"""Xray-core JSON outbound and session configuration builder."""
+
+from __future__ import annotations
+
+import ipaddress
+import json
+import re
+
+from .geodata_sources import rewrite_rule
+from .link_utils import ipv6_brackets
+from .models import (
+    ConnectionSettings,
+    CustomRouteStage,
+    CustomRouting,
+    Profile,
+    ProfileType,
+    RoutingMode,
+    TunnelMode,
+)
+
+PROXY_TAG = "proxy"
+DIRECT_TAG = "direct"
+BLOCK_TAG = "block"
+SOCKS_TAG = "socks"
+HTTP_TAG = "http"
+TUN_TAG = "tun"
+API_TAG = "api"
+BALANCER_TAG = "balancer"
+USER_LEVEL = 8
+OBSERVATORY_PROBE_INTERVAL = "1m"
+
+OBSERVING_STRATEGIES = frozenset({"leastping", "leastload"})
+
+# Public IPv4 blocks excluding 10/8, 172.16/12, 192.168/16, loopback, multicast, and broadcast.
+ROUTED_IP_BLOCKS: tuple[str, ...] = (
+    "0.0.0.0/5",
+    "8.0.0.0/7",
+    "11.0.0.0/8",
+    "12.0.0.0/6",
+    "16.0.0.0/4",
+    "32.0.0.0/3",
+    "64.0.0.0/2",
+    "128.0.0.0/3",
+    "160.0.0.0/5",
+    "168.0.0.0/6",
+    "172.0.0.0/12",
+    "172.32.0.0/11",
+    "172.64.0.0/10",
+    "172.128.0.0/9",
+    "173.0.0.0/8",
+    "174.0.0.0/7",
+    "176.0.0.0/4",
+    "192.0.0.0/9",
+    "192.128.0.0/11",
+    "192.160.0.0/13",
+    "192.169.0.0/16",
+    "192.170.0.0/15",
+    "192.172.0.0/14",
+    "192.176.0.0/12",
+    "192.192.0.0/10",
+    "193.0.0.0/8",
+    "194.0.0.0/7",
+    "196.0.0.0/6",
+    "200.0.0.0/5",
+    "208.0.0.0/4",
+)
+
+_IPV4_RE = re.compile(r"^(\d{1,3}\.){3}\d{1,3}(/\d{1,2})?$")
+_IPV6_RE = re.compile(r"^[0-9A-Fa-f:.]+(/\d{1,3})?$")
+
+
+def protocol_name(ptype: ProfileType) -> str:
+    mapping = {
+        ProfileType.VMESS: "vmess",
+        ProfileType.VLESS: "vless",
+        ProfileType.TROJAN: "trojan",
+        ProfileType.SHADOWSOCKS: "shadowsocks",
+        ProfileType.SOCKS: "socks",
+        ProfileType.HTTP: "http",
+        ProfileType.WIREGUARD: "wireguard",
+        ProfileType.HYSTERIA2: "hysteria",
+    }
+    if ptype == ProfileType.NAIVE:
+        raise ValueError("NaiveProxy is not supported by Xray-core")
+    if ptype == ProfileType.BALANCER:
+        raise ValueError("Balancer is not a concrete outbound")
+    return mapping[ptype]
+
+
+def build_outbound(profile: Profile, tag: str = PROXY_TAG) -> dict:
+    """Build one Xray outbound dictionary in flat Xray-core settings dialect."""
+    ob: dict = {
+        "tag": tag,
+        "protocol": protocol_name(profile.type),
+        "settings": _outbound_settings(profile),
+    }
+    if profile.type != ProfileType.WIREGUARD:
+        stream = _stream_settings(profile)
+        if stream is not None:
+            ob["streamSettings"] = stream
+    ob["mux"] = {"enabled": False}
+    return ob
+
+
+def _host(profile: Profile) -> str:
+    return ipv6_brackets(profile.server)
+
+
+def _outbound_settings(p: Profile) -> dict:
+    if p.type == ProfileType.VMESS:
+        return {
+            "address": _host(p),
+            "port": p.server_port,
+            "id": p.password,
+            "security": p.method or "auto",
+            "level": USER_LEVEL,
+        }
+    if p.type == ProfileType.VLESS:
+        out: dict = {
+            "address": _host(p),
+            "port": p.server_port,
+            "id": p.password,
+            "encryption": p.method or "none",
+            "level": USER_LEVEL,
+        }
+        if p.flow:
+            out["flow"] = p.flow
+        return out
+    if p.type == ProfileType.TROJAN:
+        out = {
+            "address": _host(p),
+            "port": p.server_port,
+            "password": p.password,
+            "level": USER_LEVEL,
+        }
+        if p.flow:
+            out["flow"] = p.flow
+        return out
+    if p.type == ProfileType.SHADOWSOCKS:
+        return {
+            "address": _host(p),
+            "port": p.server_port,
+            "method": p.method,
+            "password": p.password,
+            "level": USER_LEVEL,
+        }
+    if p.type in (ProfileType.SOCKS, ProfileType.HTTP):
+        out = {"address": _host(p), "port": p.server_port, "level": USER_LEVEL}
+        if p.username:
+            out["user"] = p.username
+        if p.password:
+            out["pass"] = p.password
+        return out
+    if p.type == ProfileType.HYSTERIA2:
+        return {"version": 2, "address": _host(p), "port": p.server_port}
+    if p.type == ProfileType.WIREGUARD:
+        peer: dict = {
+            "publicKey": p.public_key,
+            "endpoint": f"{_host(p)}:{p.server_port}",
+            "keepAlive": 0,
+        }
+        if p.wg_preshared_key:
+            peer["preSharedKey"] = p.wg_preshared_key
+        wg: dict = {
+            "secretKey": p.wg_secret_key,
+            "address": [a.strip() for a in p.wg_local_address.split(",") if a.strip()],
+            "peers": [peer],
+            "mtu": p.wg_mtu if p.wg_mtu > 0 else 1420,
+            "remoteDNS": ["1.1.1.1", "8.8.8.8"],
+        }
+        res_bytes = [
+            int(part.strip())
+            for part in p.wg_reserved.split(",")
+            if part.strip().isdigit()
+        ]
+        if len(res_bytes) == 3:
+            wg["reserved"] = res_bytes
+        return wg
+    raise ValueError(f"Unsupported profile type: {p.type}")
+
+
+def _stream_settings(p: Profile) -> dict | None:
+    network = "hysteria" if p.type == ProfileType.HYSTERIA2 else (p.network or "tcp")
+    stream: dict = {"network": network}
+
+    if p.security == "tls":
+        stream["security"] = "tls"
+        stream["tlsSettings"] = _tls_settings(p)
+    elif p.security == "reality":
+        stream["security"] = "reality"
+        stream["realitySettings"] = _reality_settings(p)
+
+    t_pair = _transport_settings(p)
+    if t_pair is not None:
+        stream[t_pair[0]] = t_pair[1]
+
+    if p.type == ProfileType.HYSTERIA2 or p.network == "hysteria":
+        stream["hysteriaSettings"] = {"version": 2, "auth": p.password}
+        fm = _final_mask(p)
+        if fm is not None:
+            stream["finalmask"] = fm
+
+    if len(stream) > 1 or network not in ("tcp", "raw"):
+        return stream
+    return None
+
+
+def _tls_settings(p: Profile) -> dict:
+    tls: dict = {}
+    if p.sni:
+        tls["serverName"] = p.sni
+    if p.allow_insecure:
+        tls["allowInsecure"] = True
+    if p.tls_trust_certificate:
+        tls["disableSystemRoot"] = True
+        tls["certificates"] = [
+            {"usage": "verify", "certificate": p.tls_trust_certificate.splitlines()}
+        ]
+    if p.fingerprint:
+        tls["fingerprint"] = p.fingerprint
+    alpn = [a.strip() for a in p.alpn.split(",") if a.strip()]
+    if not alpn and (p.type == ProfileType.HYSTERIA2 or p.network == "hysteria"):
+        alpn = ["h3"]
+    if alpn:
+        tls["alpn"] = alpn
+    return tls
+
+
+def _reality_settings(p: Profile) -> dict:
+    rel: dict = {"publicKey": p.public_key, "show": False}
+    if p.sni:
+        rel["serverName"] = p.sni
+    if p.fingerprint:
+        rel["fingerprint"] = p.fingerprint
+    if p.short_id:
+        rel["shortId"] = p.short_id
+    if p.spider_x:
+        rel["spiderX"] = p.spider_x
+    return rel
+
+
+def _transport_settings(p: Profile) -> tuple[str, dict] | None:
+    net = p.network
+    if net in ("tcp", "raw"):
+        if p.header_type != "http":
+            return None
+        req: dict = {"path": [p.path or "/"]}
+        hosts = [h.strip() for h in p.host.split(",") if h.strip()]
+        if hosts:
+            req["headers"] = {"Host": hosts}
+        return "tcpSettings", {"header": {"type": "http", "request": req}}
+    if net in ("kcp", "mkcp"):
+        kcp: dict = {"header": {"type": p.header_type or "none"}}
+        if p.seed:
+            kcp["seed"] = p.seed
+        return "kcpSettings", kcp
+    if net in ("ws", "websocket"):
+        ws: dict = {"path": p.path}
+        if p.host:
+            ws["host"] = p.host
+        return "wsSettings", ws
+    if net == "httpupgrade":
+        up: dict = {"path": p.path}
+        if p.host:
+            up["host"] = p.host
+        return "httpupgradeSettings", up
+    if net == "grpc":
+        grpc: dict = {"serviceName": p.service_name}
+        if p.authority:
+            grpc["authority"] = p.authority
+        if p.mode == "multi":
+            grpc["multiMode"] = True
+        return "grpcSettings", grpc
+    if net in ("xhttp", "splithttp"):
+        xh: dict = {"path": p.path, "mode": p.mode or "auto"}
+        if p.host:
+            xh["host"] = p.host
+        if p.xhttp_extra:
+            try:
+                xh["extra"] = json.loads(p.xhttp_extra)
+            except Exception:
+                pass
+        return "xhttpSettings", xh
+    return None
+
+
+def _final_mask(p: Profile) -> dict | None:
+    udp: list[dict] = []
+    if p.obfs_password:
+        udp.append({"type": "salamander", "settings": {"password": p.obfs_password}})
+    if p.port_hopping:
+        udp.append(
+            {
+                "type": "udphop",
+                "settings": {
+                    "mode": "intervalremote",
+                    "interval": p.port_hopping_interval or "30",
+                    "remotePorts": p.port_hopping,
+                },
+            }
+        )
+    if not udp and p.hysteria_up_mbps is None and p.hysteria_down_mbps is None:
+        return None
+    fm: dict = {}
+    if udp:
+        fm["udp"] = udp
+    if p.hysteria_up_mbps is not None or p.hysteria_down_mbps is not None:
+        qp: dict = {"congestion": "brutal"}
+        if p.hysteria_up_mbps is not None:
+            qp["brutalUp"] = f"{p.hysteria_up_mbps} mbps"
+        if p.hysteria_down_mbps is not None:
+            qp["brutalDown"] = f"{p.hysteria_down_mbps} mbps"
+        fm["quicParams"] = qp
+    return fm
+
+
+def _sniffing_block() -> dict:
+    return {"enabled": True, "destOverride": ["http", "tls", "quic"]}
+
+
+def _member_tag(index: int) -> str:
+    return PROXY_TAG if index == 0 else f"{PROXY_TAG}-{index + 1}"
+
+
+def _is_ip_entry(entry: str) -> bool:
+    if _IPV4_RE.fullmatch(entry):
+        try:
+            ipaddress.ip_network(entry, strict=False)
+            return True
+        except ValueError:
+            return False
+    if ":" in entry and _IPV6_RE.fullmatch(entry):
+        try:
+            ipaddress.ip_network(entry, strict=False)
+            return True
+        except ValueError:
+            return False
+    return False
+
+
+def _custom_route_rules(
+    entries: tuple[str, ...], outbound: str | None, balancer: str | None = None
+) -> list[dict]:
+    domains: list[str] = []
+    ips: list[str] = []
+    for raw in entries:
+        e = raw.strip()
+        if not e:
+            continue
+        low = e.lower()
+        if low.startswith("geoip:"):
+            ips.append("geoip:" + e[6:])
+        elif low.startswith("geosite:"):
+            domains.append("geosite:" + e[8:])
+        elif low.startswith("ext:"):
+            file_part = e[4:].split(":", 1)[0].lower()
+            (ips if "geoip" in file_part else domains).append(e)
+        elif low.startswith(("domain:", "full:", "regexp:", "keyword:", "dotless:")):
+            domains.append(e)
+        elif _is_ip_entry(e):
+            ips.append(e)
+        else:
+            domains.append(f"domain:{e}")
+
+    rules: list[dict] = []
+    for field_name, vals in (("domain", domains), ("ip", ips)):
+        if vals:
+            deduped = list(dict.fromkeys(vals))
+            r: dict = {"type": "field", field_name: deduped}
+            if balancer:
+                r["balancerTag"] = balancer
+            elif outbound:
+                r["outboundTag"] = outbound
+            rules.append(r)
+    return rules
+
+
+def _panel_rules(raw_rules: str, balanced: bool) -> list[dict]:
+    if not raw_rules.strip():
+        return []
+    try:
+        parsed = json.loads(raw_rules)
+    except Exception:
+        return []
+    if not isinstance(parsed, list):
+        return []
+    out: list[dict] = []
+    for r in parsed:
+        if not isinstance(r, dict):
+            continue
+        target = str(r.get("outboundTag") or r.get("balancerTag") or "").strip().lower()
+        rewritten = dict(r)
+        rewritten.pop("outboundTag", None)
+        rewritten.pop("balancerTag", None)
+        if target in ("direct", "freedom", "bypass"):
+            rewritten["outboundTag"] = DIRECT_TAG
+        elif target in ("block", "blackhole"):
+            rewritten["outboundTag"] = BLOCK_TAG
+        elif balanced:
+            rewritten["balancerTag"] = BALANCER_TAG
+        else:
+            rewritten["outboundTag"] = PROXY_TAG
+        out.append(rewritten)
+    return out
+
+
+def build_full_config(
+    profile: Profile,
+    settings: ConnectionSettings,
+    members: list[Profile] | None = None,
+    api_port: int = 0,
+    socks_port: int | None = None,
+    http_port: int | None = None,
+) -> str:
+    """Build complete Xray JSON config for TUN, PROXY, or MIXED mode."""
+    members = members or []
+    if profile.type == ProfileType.BALANCER and not members:
+        raise ValueError("Balancer has no usable servers")
+    if profile.type == ProfileType.NAIVE:
+        raise ValueError("NaiveProxy is not supported by Xray-core")
+
+    balancer_members = members if profile.type == ProfileType.BALANCER else []
+    strategy = profile.balancer_strategy or "random"
+    effective_socks = socks_port if socks_port is not None else settings.local_socks_port
+    effective_http = http_port if http_port is not None else settings.local_http_port
+
+    inbounds: list[dict] = []
+    if api_port > 0:
+        inbounds.append(
+            {
+                "tag": API_TAG,
+                "listen": "127.0.0.1",
+                "port": api_port,
+                "protocol": "dokodemo-door",
+                "settings": {"address": "127.0.0.1"},
+            }
+        )
+
+    # Always expose local SOCKS5 on loopback (internal probes + proxy/mixed apps).
+    inbounds.append(
+        {
+            "tag": SOCKS_TAG,
+            "listen": "127.0.0.1",
+            "port": effective_socks,
+            "protocol": "socks",
+            "settings": {"auth": "noauth", "udp": True, "userLevel": USER_LEVEL},
+            "sniffing": _sniffing_block(),
+        }
+    )
+
+    if settings.tunnel_mode in (TunnelMode.PROXY, TunnelMode.MIXED):
+        inbounds.append(
+            {
+                "tag": HTTP_TAG,
+                "listen": "127.0.0.1",
+                "port": effective_http,
+                "protocol": "http",
+                "settings": {"userLevel": USER_LEVEL},
+                "sniffing": _sniffing_block(),
+            }
+        )
+
+    if settings.tunnel_mode in (TunnelMode.TUN, TunnelMode.MIXED):
+        route_cidrs = (
+            list(ROUTED_IP_BLOCKS) + ["2000::/3"]
+            if settings.bypass_lan
+            else ["0.0.0.0/0", "::/0"]
+        )
+        inbounds.append(
+            {
+                "tag": TUN_TAG,
+                "protocol": "tun",
+                "settings": {
+                    "name": settings.tun_name,
+                    "mtu": settings.tun_mtu,
+                    "userLevel": USER_LEVEL,
+                    "gateway": ["172.19.0.1/30", "fd00:19::1/126"],
+                    "autoSystemRoutingTable": route_cidrs,
+                    "autoOutboundsInterface": "auto",
+                },
+                "sniffing": _sniffing_block(),
+            }
+        )
+
+    outbounds: list[dict] = []
+    if balancer_members:
+        for idx, member in enumerate(balancer_members):
+            outbounds.append(build_outbound(member, _member_tag(idx)))
+    else:
+        outbounds.append(build_outbound(profile, PROXY_TAG))
+
+    outbounds.append(
+        {
+            "tag": DIRECT_TAG,
+            "protocol": "freedom",
+            "settings": {"domainStrategy": "UseIP"},
+        }
+    )
+    outbounds.append(
+        {
+            "tag": BLOCK_TAG,
+            "protocol": "blackhole",
+            "settings": {"response": {"type": "http"}},
+        }
+    )
+
+    routing = _build_routing(
+        mode=settings.routing_mode,
+        balanced=bool(balancer_members),
+        strategy=strategy,
+        profile_rules=profile.routing_rules if settings.routing_mode == RoutingMode.GLOBAL else "",
+        geodata_sources=profile.geodata_sources,
+        custom=settings.custom_routing,
+        has_api=api_port > 0,
+    )
+
+    cfg: dict = {
+        "stats": {},
+        "log": {"access": "none", "loglevel": "warning"},
+        "policy": {
+            "levels": {
+                str(USER_LEVEL): {
+                    "handshake": 4,
+                    "connIdle": 300,
+                    "uplinkOnly": 1,
+                    "downlinkOnly": 1,
+                }
+            },
+            "system": {
+                "statsOutboundUplink": True,
+                "statsOutboundDownlink": True,
+            },
+        },
+        "inbounds": inbounds,
+        "outbounds": outbounds,
+        "routing": routing,
+        "dns": {
+            "hosts": {},
+            "servers": ["localhost", *settings.dns_servers],
+        },
+    }
+    if api_port > 0:
+        cfg["api"] = {"tag": API_TAG, "services": ["StatsService"]}
+    if balancer_members and strategy in OBSERVING_STRATEGIES:
+        cfg["observatory"] = {
+            "subjectSelector": [PROXY_TAG],
+            "probeURL": settings.delay_test_url,
+            "probeInterval": OBSERVATORY_PROBE_INTERVAL,
+            "enableConcurrency": True,
+        }
+    return json.dumps(cfg)
+
+
+def _build_routing(
+    mode: RoutingMode,
+    balanced: bool,
+    strategy: str,
+    profile_rules: str,
+    geodata_sources: str,
+    custom: CustomRouting,
+    has_api: bool,
+) -> dict:
+    routing: dict = {"domainStrategy": "AsIs"}
+    if balanced:
+        bal: dict = {
+            "tag": BALANCER_TAG,
+            "selector": [PROXY_TAG],
+            "strategy": {"type": strategy},
+        }
+        if strategy.lower() in OBSERVING_STRATEGIES:
+            bal["fallbackTag"] = PROXY_TAG
+        routing["balancers"] = [bal]
+
+    rules: list[dict] = []
+    if has_api:
+        rules.append({"type": "field", "inboundTag": [API_TAG], "outboundTag": API_TAG})
+
+    if custom.enabled:
+        for stage in custom.stage_order:
+            entries = (
+                custom.blocked
+                if stage == CustomRouteStage.BLOCKED
+                else custom.direct
+                if stage == CustomRouteStage.DIRECT
+                else custom.proxy
+            )
+            outbound = (
+                BLOCK_TAG
+                if stage == CustomRouteStage.BLOCKED
+                else DIRECT_TAG
+                if stage == CustomRouteStage.DIRECT
+                else (None if balanced else PROXY_TAG)
+            )
+            balancer = BALANCER_TAG if (balanced and stage == CustomRouteStage.PROXY) else None
+            rules.extend(_custom_route_rules(entries, outbound, balancer))
+        catch: dict = {"type": "field", "network": "tcp,udp"}
+        if balanced:
+            catch["balancerTag"] = BALANCER_TAG
+        else:
+            catch["outboundTag"] = PROXY_TAG
+        rules.append(catch)
+    else:
+        effective = (
+            RoutingMode.DISABLED
+            if mode == RoutingMode.GLOBAL and not profile_rules.strip()
+            else mode
+        )
+        if effective.region:
+            reg = effective.region
+            rules.append({"type": "field", "protocol": ["bittorrent"], "outboundTag": DIRECT_TAG})
+            doms = []
+            if reg == "ru":
+                doms.append("geosite:category-ru")
+            elif reg == "ir":
+                doms.append("geosite:category-ir")
+            elif reg == "cn":
+                doms.append("geosite:cn")
+            doms.append(f"domain:{reg}")
+            rules.append({"type": "field", "domain": doms, "outboundTag": DIRECT_TAG})
+            rules.append({"type": "field", "ip": [f"geoip:{reg}"], "outboundTag": DIRECT_TAG})
+
+        if effective != RoutingMode.DISABLED:
+            rules.append({"type": "field", "port": "443", "network": "udp", "outboundTag": BLOCK_TAG})
+            rules.append({"type": "field", "ip": ["geoip:private"], "outboundTag": DIRECT_TAG})
+            rules.append({"type": "field", "domain": ["geosite:private"], "outboundTag": DIRECT_TAG})
+            for pr in _panel_rules(profile_rules, balanced):
+                rules.append(rewrite_rule(pr, geodata_sources))
+
+        if balanced:
+            rules.append({"type": "field", "network": "tcp,udp", "balancerTag": BALANCER_TAG})
+
+    routing["rules"] = rules
+    return routing
+
+
+def build_test_config(profile: Profile, socks_port: int) -> str:
+    """Single-outbound test config exposing one local SOCKS5 port for latency probing."""
+    if profile.type == ProfileType.NAIVE:
+        raise ValueError("NaiveProxy is not supported by Xray-core")
+    return json.dumps(
+        {
+            "log": {"loglevel": "warning"},
+            "inbounds": [
+                {
+                    "tag": "probe",
+                    "listen": "127.0.0.1",
+                    "port": socks_port,
+                    "protocol": "socks",
+                    "settings": {"auth": "noauth", "udp": False},
+                }
+            ],
+            "outbounds": [build_outbound(profile, PROXY_TAG)],
+            "routing": {"domainStrategy": "AsIs", "rules": []},
+        }
+    )
+
+
+def build_batch_probe_config(targets: list[tuple[Profile, int]]) -> str:
+    """Multi-outbound ephemeral Xray config mapping each local SOCKS port -> outbound tag."""
+    inbounds: list[dict] = []
+    outbounds: list[dict] = []
+    rules: list[dict] = []
+    for idx, (prof, port) in enumerate(targets):
+        in_tag = f"in-{idx}"
+        out_tag = f"out-{idx}"
+        inbounds.append(
+            {
+                "tag": in_tag,
+                "listen": "127.0.0.1",
+                "port": port,
+                "protocol": "socks",
+                "settings": {"auth": "noauth", "udp": False},
+            }
+        )
+        outbounds.append(build_outbound(prof, out_tag))
+        rules.append({"type": "field", "inboundTag": [in_tag], "outboundTag": out_tag})
+    return json.dumps(
+        {
+            "log": {"loglevel": "none"},
+            "inbounds": inbounds,
+            "outbounds": outbounds,
+            "routing": {"domainStrategy": "AsIs", "rules": rules},
+        }
+    )

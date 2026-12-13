@@ -1,0 +1,141 @@
+"""Tests for XrayConfigBuilder (TUN, PROXY, MIXED modes, balancers, custom routing)."""
+
+import json
+
+from chumpy_linux.core.models import (
+    ConnectionSettings,
+    CustomRouteStage,
+    CustomRouting,
+    Profile,
+    ProfileType,
+    RoutingMode,
+    TunnelMode,
+)
+from chumpy_linux.core.xray_config import build_full_config, build_outbound, build_test_config
+
+
+def _sample_vless() -> Profile:
+    return Profile(
+        id="p1",
+        type=ProfileType.VLESS,
+        remarks="FI",
+        server="198.51.100.10",
+        server_port=443,
+        password="11111111-1111-1111-1111-111111111111",
+        method="none",
+        network="xhttp",
+        path="/xh",
+        security="reality",
+        sni="cdn.example.com",
+        fingerprint="chrome",
+        public_key="PUBKEY",
+        short_id="ab",
+    ).with_link_key()
+
+
+def test_build_full_config_modes():
+    p = _sample_vless()
+
+    proxy_cfg = json.loads(
+        build_full_config(
+            p,
+            ConnectionSettings(tunnel_mode=TunnelMode.PROXY, local_socks_port=10808, local_http_port=10809),
+            api_port=18080,
+        )
+    )
+    protocols = {ib["protocol"] for ib in proxy_cfg["inbounds"]}
+    assert protocols == {"dokodemo-door", "socks", "http"}
+
+    tun_cfg = json.loads(
+        build_full_config(
+            p,
+            ConnectionSettings(tunnel_mode=TunnelMode.TUN, bypass_lan=True),
+            api_port=18080,
+        )
+    )
+    tun_in = next(ib for ib in tun_cfg["inbounds"] if ib["protocol"] == "tun")
+    assert "0.0.0.0/0" not in tun_in["settings"]["autoSystemRoutingTable"]
+    assert "1.0.0.0" not in tun_in["settings"]["autoSystemRoutingTable"]
+    assert "8.0.0.0/7" in tun_in["settings"]["autoSystemRoutingTable"]
+    assert tun_in["settings"]["autoOutboundsInterface"] == "auto"
+
+    mixed_cfg = json.loads(
+        build_full_config(
+            p,
+            ConnectionSettings(tunnel_mode=TunnelMode.MIXED, bypass_lan=False),
+            api_port=18080,
+        )
+    )
+    mixed_protocols = {ib["protocol"] for ib in mixed_cfg["inbounds"]}
+    assert mixed_protocols == {"dokodemo-door", "socks", "http", "tun"}
+    mixed_tun = next(ib for ib in mixed_cfg["inbounds"] if ib["protocol"] == "tun")
+    assert mixed_tun["settings"]["autoSystemRoutingTable"] == ["0.0.0.0/0", "::/0"]
+
+
+def test_custom_routing_and_region_bypass():
+    p = _sample_vless()
+    custom = CustomRouting(
+        enabled=True,
+        blocked=("geosite:category-ads-all", "1.1.1.1"),
+        direct=("example.ru", "192.168.0.0/16"),
+        proxy=("geosite:youtube",),
+        stage_order=(CustomRouteStage.DIRECT, CustomRouteStage.BLOCKED, CustomRouteStage.PROXY),
+    )
+    cfg = json.loads(
+        build_full_config(
+            p,
+            ConnectionSettings(tunnel_mode=TunnelMode.PROXY, routing_mode=RoutingMode.BYPASS_RU, custom_routing=custom),
+            api_port=18080,
+        )
+    )
+    rules = cfg["routing"]["rules"]
+    # First rule is API inbound rule, then custom routing rules in stage_order.
+    assert rules[1]["outboundTag"] == "direct"
+    assert rules[1]["domain"] == ["domain:example.ru"]
+    assert rules[2]["ip"] == ["192.168.0.0/16"]
+    assert rules[3]["outboundTag"] == "block"
+    assert rules[-1]["network"] == "tcp,udp"
+    assert rules[-1]["outboundTag"] == "proxy"
+
+
+def test_balancer_and_hysteria2_outbound():
+    hy = Profile(
+        id="hy1",
+        type=ProfileType.HYSTERIA2,
+        server="hy.example.com",
+        server_port=8443,
+        password="auth",
+        network="hysteria",
+        security="tls",
+        sni="hy.example.com",
+        obfs_password="obfs",
+        port_hopping="20000-30000",
+        port_hopping_interval="30",
+        hysteria_up_mbps=50,
+        hysteria_down_mbps=200,
+    ).with_link_key()
+    ob = build_outbound(hy)
+    assert ob["protocol"] == "hysteria"
+    assert ob["streamSettings"]["finalmask"]["quicParams"]["brutalUp"] == "50 mbps"
+
+    p1 = _sample_vless()
+    bal = Profile(
+        id="b1",
+        type=ProfileType.BALANCER,
+        remarks="Auto",
+        balancer_strategy="leastping",
+        balancer_members=f"{p1.link_key}\n{hy.link_key}",
+    ).with_link_key()
+    cfg = json.loads(
+        build_full_config(
+            bal,
+            ConnectionSettings(tunnel_mode=TunnelMode.PROXY),
+            members=[p1, hy],
+            api_port=18080,
+        )
+    )
+    assert "observatory" in cfg
+    assert cfg["routing"]["balancers"][0]["strategy"]["type"] == "leastping"
+
+    test_cfg = json.loads(build_test_config(p1, socks_port=19001))
+    assert test_cfg["inbounds"][0]["port"] == 19001

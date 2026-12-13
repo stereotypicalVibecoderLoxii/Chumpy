@@ -1,0 +1,13 @@
+[Desktop Entry]
+Type=Application
+Name=Chumpy
+GenericName=VPN Client
+Comment=Material 3 Expressive Xray client for Linux & Wayland
+Exec=__CHUMPY_DIR__/chumpy %u
+Icon=__CHUMPY_DIR__/assets/icon.svg
+Terminal=false
+Categories=Network;Security;
+StartupNotify=true
+StartupWMClass=dev.chumpy.Client
+MimeType=x-scheme-handler/chumpy;
+Keywords=vpn;xray;vless;proxy;tun;
