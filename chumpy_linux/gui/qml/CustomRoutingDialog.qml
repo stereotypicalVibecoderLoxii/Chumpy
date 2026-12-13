@@ -24,6 +24,7 @@ Popup {
     property var stageOrder: ["BLOCKED", "DIRECT", "PROXY"]
     property var loadedSites: []
     property var loadedIps: []
+    property string catError: ""
     property string catSearch: ""
     property string activeStageTarget: "DIRECT"
 
@@ -38,7 +39,28 @@ Popup {
         customGeosite = cr.customGeosite === true
         customGeoip = cr.customGeoip === true
         stageOrder = cr.stageOrder ? cr.stageOrder.slice() : ["BLOCKED", "DIRECT", "PROXY"]
+        catError = ""
+        blockedArea.text = blockedText
+        directArea.text = directText
+        proxyArea.text = proxyText
+        geositeField.text = geositeUrl
+        geoipField.text = geoipUrl
+        catSearchField.text = ""
+        catSearch = ""
         chumpy.loadGeodataCategories(geositeUrl, geoipUrl, customGeosite, customGeoip)
+    }
+
+    function appendCategory(item) {
+        if (activeStageTarget === "BLOCKED") {
+            blockedText = (blockedText ? blockedText + "\n" : "") + item
+            blockedArea.text = blockedText
+        } else if (activeStageTarget === "DIRECT") {
+            directText = (directText ? directText + "\n" : "") + item
+            directArea.text = directText
+        } else {
+            proxyText = (proxyText ? proxyText + "\n" : "") + item
+            proxyArea.text = proxyText
+        }
     }
 
     onOpened: syncFromSettings()
@@ -48,34 +70,39 @@ Popup {
         function onGeodataCategoriesReady(sites, ips, err) {
             root.loadedSites = sites
             root.loadedIps = ips
+            root.catError = err || ""
         }
     }
 
     FileDialog {
         id: geositeDlg
-        title: "Import geosite.dat"
+        title: strings.cr_import_geosite || "Import geosite.dat"
         nameFilters: ["GeoData (*.dat)"]
         onAccepted: {
-            chumpy.importGeodataFile("geosite", selectedFile.toString())
-            customGeosite = true
-            chumpy.loadGeodataCategories(geositeUrl, geoipUrl, true, customGeoip)
+            if (chumpy.importGeodataFile("geosite", selectedFile.toString())) {
+                customGeosite = true
+                chumpy.loadGeodataCategories(geositeUrl, geoipUrl, true, customGeoip)
+            }
         }
     }
 
     FileDialog {
         id: geoipDlg
-        title: "Import geoip.dat"
+        title: strings.cr_import_geoip || "Import geoip.dat"
         nameFilters: ["GeoData (*.dat)"]
         onAccepted: {
-            chumpy.importGeodataFile("geoip", selectedFile.toString())
-            customGeoip = true
-            chumpy.loadGeodataCategories(geositeUrl, geoipUrl, customGeosite, true)
+            if (chumpy.importGeodataFile("geoip", selectedFile.toString())) {
+                customGeoip = true
+                chumpy.loadGeodataCategories(geositeUrl, geoipUrl, customGeosite, true)
+            }
         }
     }
 
     background: Rectangle {
         radius: 28
         color: colors.surfaceContainerHigh
+        border.width: 1
+        border.color: colors.outlineVariant
     }
 
     Column {
@@ -84,6 +111,7 @@ Popup {
         spacing: 12
 
         Row {
+            id: crHeader
             width: parent.width
             Text {
                 anchors.verticalCenter: parent.verticalCenter
@@ -91,9 +119,11 @@ Popup {
                 color: colors.onSurface
                 font.pixelSize: 18
                 font.weight: Font.Medium
-                width: parent.width - 110
+                width: parent.width - 56
+                elide: Text.ElideRight
             }
-            Switch {
+            M3Switch {
+                colors: root.colors
                 checked: root.enabledVal
                 onToggled: root.enabledVal = checked
             }
@@ -101,7 +131,7 @@ Popup {
 
         Flickable {
             width: parent.width
-            height: parent.height - 96
+            height: Math.max(120, parent.height - crHeader.height - crFooter.height - 24)
             contentHeight: formCol.implicitHeight
             clip: true
 
@@ -111,8 +141,9 @@ Popup {
                 spacing: 10
 
                 // Stage order controls.
-                Text { text: "Порядок стадий:"; color: colors.onSurfaceVariant; font.pixelSize: 12 }
-                Row {
+                Text { text: strings.cr_stage_order || "Порядок стадий:"; color: colors.onSurfaceVariant; font.pixelSize: 12; width: parent.width; wrapMode: Text.WordWrap }
+                Flow {
+                    width: parent.width
                     spacing: 8
                     Repeater {
                         model: root.stageOrder
@@ -139,64 +170,101 @@ Popup {
 
                 Text { text: strings.custom_routing_blocked || "Блокировать"; color: colors.error; font.pixelSize: 13; font.weight: Font.Medium }
                 TextArea {
+                    id: blockedArea
                     width: parent.width; height: 76
-                    text: root.blockedText
                     onTextChanged: root.blockedText = text
                     placeholderText: "geosite:category-ads-all, example.com"
+                    placeholderTextColor: colors.onSurfaceVariant
                     color: colors.onSurface
-                    background: Rectangle { radius: 14; color: colors.surfaceContainer }
+                    selectionColor: colors.primaryContainer
+                    selectedTextColor: colors.onPrimaryContainer
+                    wrapMode: TextArea.Wrap
+                    background: Rectangle {
+                        radius: 14
+                        color: colors.surfaceContainerLow
+                        border.width: blockedArea.activeFocus ? 2 : 1
+                        border.color: blockedArea.activeFocus ? colors.primary : colors.outlineVariant
+                    }
                 }
 
                 Text { text: strings.custom_routing_direct || "Напрямую"; color: colors.primary; font.pixelSize: 13; font.weight: Font.Medium }
                 TextArea {
+                    id: directArea
                     width: parent.width; height: 76
-                    text: root.directText
                     onTextChanged: root.directText = text
                     placeholderText: "geosite:category-ru, geoip:ru, 192.168.0.0/16"
+                    placeholderTextColor: colors.onSurfaceVariant
                     color: colors.onSurface
-                    background: Rectangle { radius: 14; color: colors.surfaceContainer }
+                    selectionColor: colors.primaryContainer
+                    selectedTextColor: colors.onPrimaryContainer
+                    wrapMode: TextArea.Wrap
+                    background: Rectangle {
+                        radius: 14
+                        color: colors.surfaceContainerLow
+                        border.width: directArea.activeFocus ? 2 : 1
+                        border.color: directArea.activeFocus ? colors.primary : colors.outlineVariant
+                    }
                 }
 
                 Text { text: strings.custom_routing_proxy || "Через прокси"; color: colors.tertiary; font.pixelSize: 13; font.weight: Font.Medium }
                 TextArea {
+                    id: proxyArea
                     width: parent.width; height: 76
-                    text: root.proxyText
                     onTextChanged: root.proxyText = text
                     placeholderText: "geosite:youtube, domain:openai.com"
+                    placeholderTextColor: colors.onSurfaceVariant
                     color: colors.onSurface
-                    background: Rectangle { radius: 14; color: colors.surfaceContainer }
+                    selectionColor: colors.primaryContainer
+                    selectedTextColor: colors.onPrimaryContainer
+                    wrapMode: TextArea.Wrap
+                    background: Rectangle {
+                        radius: 14
+                        color: colors.surfaceContainerLow
+                        border.width: proxyArea.activeFocus ? 2 : 1
+                        border.color: proxyArea.activeFocus ? colors.primary : colors.outlineVariant
+                    }
                 }
 
                 // Geodata presets & custom files.
-                Row {
+                Flow {
+                    width: parent.width
                     spacing: 8
-                    Button { text: "Import geosite.dat"; onClicked: geositeDlg.open() }
-                    Button { text: "Import geoip.dat"; onClicked: geoipDlg.open() }
+                    M3Button { colors: root.colors; tonal: true; text: strings.cr_import_geosite || "Import geosite.dat"; onClicked: geositeDlg.open() }
+                    M3Button { colors: root.colors; tonal: true; text: strings.cr_import_geoip || "Import geoip.dat"; onClicked: geoipDlg.open() }
                 }
 
-                TextField {
+                M3TextField {
+                    id: geositeField
                     width: parent.width
+                    colors: root.colors
                     placeholderText: "geosite.dat HTTPS URL"
-                    text: root.geositeUrl
                     onTextChanged: root.geositeUrl = text
-                    color: colors.onSurface
                 }
 
-                TextField {
+                M3TextField {
+                    id: geoipField
                     width: parent.width
+                    colors: root.colors
                     placeholderText: "geoip.dat HTTPS URL"
-                    text: root.geoipUrl
                     onTextChanged: root.geoipUrl = text
-                    color: colors.onSurface
+                }
+
+                Text {
+                    visible: root.catError !== ""
+                    width: parent.width
+                    text: root.catError
+                    color: colors.error
+                    font.pixelSize: 11
+                    wrapMode: Text.WordWrap
                 }
 
                 // Category quick-adder.
-                TextField {
+                M3TextField {
+                    id: catSearchField
                     width: parent.width
-                    placeholderText: "Поиск категорий (например: RU, YOUTUBE, ADS)…"
-                    text: root.catSearch
+                    colors: root.colors
+                    placeholderText: strings.cr_search_cats || "Поиск категорий (например: RU, YOUTUBE, ADS)…"
                     onTextChanged: root.catSearch = text
-                    color: colors.onSurface
                 }
 
                 Flow {
@@ -221,11 +289,7 @@ Popup {
                             containerColor: colors.secondaryContainer
                             contentColor: colors.onSecondaryContainer
                             clickable: true
-                            onClicked: {
-                                if (root.activeStageTarget === "BLOCKED") root.blockedText = (root.blockedText ? root.blockedText + "\n" : "") + modelData
-                                else if (root.activeStageTarget === "DIRECT") root.directText = (root.directText ? root.directText + "\n" : "") + modelData
-                                else root.proxyText = (root.proxyText ? root.proxyText + "\n" : "") + modelData
-                            }
+                            onClicked: root.appendCategory(modelData)
                         }
                     }
                 }
@@ -233,10 +297,12 @@ Popup {
         }
 
         Row {
+            id: crFooter
             anchors.right: parent.right
             spacing: 10
-            Button { text: strings.cancel || "Отмена"; onClicked: root.close() }
-            Button {
+            M3Button { colors: root.colors; tonal: true; text: strings.cancel || "Отмена"; onClicked: root.close() }
+            M3Button {
+                colors: root.colors
                 text: strings.save || "Сохранить"
                 onClicked: {
                     chumpy.saveCustomRouting({

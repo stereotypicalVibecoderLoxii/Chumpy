@@ -30,13 +30,23 @@ class ChumpyTray(QtCore.QObject):
         self._last_accent = "#6FACED"
         self._pinned: list[dict] = []
         self._lang = "ru"
+        self._submenus: list[QtWidgets.QMenu] = []
+        self._visible_state = False
+        self._icon_key: tuple | None = None
+        self._tip_key: tuple | None = None
+        self._menu_key: tuple | None = None
 
         self.update_state("DOWN", "TUN", "", "#6FACED", [], "ru")
         if QtWidgets.QSystemTrayIcon.isSystemTrayAvailable():
             self._tray.show()
+            self._visible_state = True
 
     def set_visible(self, visible: bool) -> None:
-        if visible and QtWidgets.QSystemTrayIcon.isSystemTrayAvailable():
+        should_show = visible and QtWidgets.QSystemTrayIcon.isSystemTrayAvailable()
+        if should_show == self._visible_state:
+            return
+        self._visible_state = should_show
+        if should_show:
             self._tray.show()
         else:
             self._tray.hide()
@@ -64,14 +74,32 @@ class ChumpyTray(QtCore.QObject):
         self._pinned = pinned_servers
         self._lang = lang
 
-        self._tray.setIcon(self._render_icon(state == "UP", accent_hex))
-        st_label = (
-            ("Подключено" if lang == "ru" else "Connected")
-            if state == "UP"
-            else ("Отключено" if lang == "ru" else "Disconnected")
+        is_up = state == "UP"
+        icon_key = (is_up, accent_hex if is_up else "")
+        if icon_key != self._icon_key:
+            self._icon_key = icon_key
+            self._tray.setIcon(self._render_icon(is_up, accent_hex))
+
+        tip_key = (state, mode, server, lang)
+        if tip_key != self._tip_key:
+            self._tip_key = tip_key
+            st_label = (
+                ("Подключено" if lang == "ru" else "Connected")
+                if is_up
+                else ("Отключено" if lang == "ru" else "Disconnected")
+            )
+            self._tray.setToolTip(
+                f"Chumpy · {st_label} [{mode}]" + (f"\n{server}" if server else "")
+            )
+
+        pinned_key = tuple(
+            (p.get("id"), p.get("flag"), p.get("title"), bool(p.get("selected")))
+            for p in pinned_servers[:5]
         )
-        self._tray.setToolTip(f"Chumpy · {st_label} [{mode}]" + (f"\n{server}" if server else ""))
-        self._rebuild_menu()
+        menu_key = (is_up, mode, pinned_key, lang)
+        if menu_key != self._menu_key:
+            self._menu_key = menu_key
+            self._rebuild_menu()
 
     def _render_icon(self, up: bool, accent_hex: str) -> QtGui.QIcon:
         size = 64
@@ -92,6 +120,10 @@ class ChumpyTray(QtCore.QObject):
 
     def _rebuild_menu(self) -> None:
         self._menu.clear()
+        for old_sub in self._submenus:
+            old_sub.setParent(None)
+            old_sub.deleteLater()
+        self._submenus.clear()
         ru = self._lang == "ru"
         up = self._last_state == "UP"
 
@@ -105,6 +137,7 @@ class ChumpyTray(QtCore.QObject):
 
         self._menu.addSeparator()
         mode_menu = self._menu.addMenu("Режим" if ru else "Mode")
+        self._submenus.append(mode_menu)
         for m, title in (("TUN", "TUN"), ("PROXY", "Proxy"), ("MIXED", "Смешанный" if ru else "Mixed")):
             a = mode_menu.addAction(f"{'● ' if self._last_mode == m else '  '}{title}")
             a.triggered.connect(lambda _chk=False, mode_val=m: self.mode_requested.emit(mode_val))
@@ -115,7 +148,8 @@ class ChumpyTray(QtCore.QObject):
             hdr.setEnabled(False)
             for p in self._pinned[:5]:
                 mark = "● " if p.get("selected") else "  "
-                label = f"{mark}{p.get('flag') or ''} {p.get('title') or ''}".strip()
+                flag = f"{p['flag']} " if p.get("flag") else ""
+                label = f"{mark}{flag}{p.get('title') or ''}".rstrip()
                 act = self._menu.addAction(label)
                 pid = p["id"]
                 act.triggered.connect(lambda _chk=False, sid=pid: self.select_server_requested.emit(sid))

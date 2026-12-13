@@ -12,6 +12,7 @@ from dataclasses import replace
 from .core.models import STANDALONE_SUBSCRIPTION_ID, TunnelMode
 from .core.storage import ChumpyStorage
 from .core.wayland import gui_ipc_socket_path
+from .gui.flags import split_leading_flag_and_stickers
 
 
 def send_gui_command(cmd: dict, timeout: float = 5.0) -> dict | None:
@@ -38,6 +39,7 @@ def send_gui_command(cmd: dict, timeout: float = 5.0) -> dict | None:
 
 def _offline_status(storage: ChumpyStorage) -> dict:
     conn = storage.load_connection_settings()
+    ui = storage.load_ui_settings()
     prof = (
         storage.get_profile(conn.selected_profile_id)
         if conn.selected_profile_id
@@ -49,14 +51,21 @@ def _offline_status(storage: ChumpyStorage) -> dict:
         and conn.selected_subscription_id != STANDALONE_SUBSCRIPTION_ID
         else None
     )
+    flag, clean = "", ""
+    if prof is not None:
+        raw_lbl = prof.display_label(ui.mask_addresses)
+        flag_opt, _stickers, clean = split_leading_flag_and_stickers(raw_lbl, ui.emoji_stickers)
+        flag = flag_opt or ""
+    standalone_lbl = "Standalone configs" if ui.language == "en" else "Отдельные конфиги"
     return {
         "ok": True,
         "gui_running": False,
         "state": "DOWN",
         "mode": conn.tunnel_mode.value,
-        "server": prof.display_label(storage.load_ui_settings().mask_addresses) if prof else "",
+        "server": clean,
+        "flag": flag,
         "profile_id": prof.id if prof else None,
-        "subscription": sub.name if sub else ("Отдельные конфиги" if conn.selected_subscription_id == STANDALONE_SUBSCRIPTION_ID else ""),
+        "subscription": sub.name if sub else (standalone_lbl if conn.selected_subscription_id == STANDALONE_SUBSCRIPTION_ID else ""),
         "ping_ms": prof.test_delay_millis if prof else None,
         "rx_bytes": 0,
         "tx_bytes": 0,
@@ -128,26 +137,48 @@ def main(argv: list[str] | None = None) -> int:
             resp = send_gui_command({"cmd": "servers"})
             if resp is None:
                 conn = storage.load_connection_settings()
+                ui = storage.load_ui_settings()
+                rows = []
+                for p in storage.list_profiles(conn.selected_subscription_id):
+                    if p.concealed:
+                        continue
+                    flag_opt, _stk, clean = split_leading_flag_and_stickers(
+                        p.display_label(ui.mask_addresses), ui.emoji_stickers
+                    )
+                    rows.append(
+                        {
+                            "id": p.id,
+                            "name": clean,
+                            "flag": flag_opt or "",
+                            "type": p.type.value,
+                            "ping_ms": p.test_delay_millis,
+                            "pinned": p.pinned,
+                            "selected": p.id == conn.selected_profile_id,
+                        }
+                    )
+            else:
                 rows = [
                     {
-                        "id": p.id,
-                        "name": p.display_label(False),
-                        "type": p.type.value,
-                        "ping_ms": p.test_delay_millis,
-                        "pinned": p.pinned,
-                        "selected": p.id == conn.selected_profile_id,
+                        "id": r.get("id", ""),
+                        "name": r.get("name", r.get("title", "")),
+                        "flag": r.get("flag", ""),
+                        "type": r.get("type", ""),
+                        "ping_ms": (
+                            r["ping_ms"]
+                            if "ping_ms" in r
+                            else (r["pingMs"] if r.get("pingMs", -1) >= 0 else None)
+                        ),
+                        "pinned": bool(r.get("pinned")),
+                        "selected": bool(r.get("selected")),
                     }
-                    for p in storage.list_profiles(conn.selected_subscription_id)
-                    if not p.concealed
+                    for r in resp.get("servers", [])
                 ]
-            else:
-                rows = resp.get("servers", [])
             if args.json:
                 print(json.dumps(rows, ensure_ascii=False))
             else:
                 for r in rows:
                     mark = "*" if r.get("selected") else ("📌" if r.get("pinned") else " ")
-                    ping = f"{r['ping_ms']}ms" if r.get("ping_ms") else "—"
+                    ping = f"{r['ping_ms']}ms" if r.get("ping_ms") is not None else "—"
                     print(f"{mark} {r['id']}  {r['name']} ({r['type']}, {ping})")
             return 0
 

@@ -15,7 +15,10 @@ def runtime_socket_dir() -> Path:
     xdg = os.environ.get("XDG_RUNTIME_DIR", "")
     if xdg:
         return Path(xdg)
-    return Path("/tmp")
+    fallback = Path(f"/tmp/chumpy-runtime-{os.getuid()}")
+    fallback.mkdir(parents=True, exist_ok=True)
+    os.chmod(fallback, 0o700)
+    return fallback
 
 
 def gui_ipc_socket_path() -> Path:

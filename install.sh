@@ -22,5 +22,5 @@ echo "Installed chumpy & chumpyctl to ~/.local/bin and desktop entry + chumpy://
 echo ""
 echo "Optional: To run TUN/Mixed mode without Polkit password prompts on every connect,"
 echo "install the systemd daemon (requires sudo):"
-echo "  sed 's|__CHUMPY_DIR__|${ROOT}|g' '${ROOT}/integrations/chumpyd.service' | sudo tee /etc/systemd/system/chumpyd.service >/dev/null"
+echo "  sed -e 's|__CHUMPY_DIR__|${ROOT}|g' -e 's|__CHUMPY_UID__|$(id -u)|g' '${ROOT}/integrations/chumpyd.service' | sudo tee /etc/systemd/system/chumpyd.service >/dev/null"
 echo "  sudo systemctl daemon-reload && sudo systemctl enable --now chumpyd"

@@ -41,6 +41,14 @@ def _read_varint(stream: io.BufferedIOBase, eof_ok: bool = False) -> int | None:
     raise ValueError("Invalid varint")
 
 
+def _varint_len(value: int) -> int:
+    n = 1
+    while value >= 0x80:
+        value >>= 7
+        n += 1
+    return n
+
+
 def _write_varint(stream: io.BufferedIOBase, value: int) -> None:
     if value < 0:
         raise ValueError("Negative varint")
@@ -143,7 +151,7 @@ def filter_categories(source: Path, target: Path, selected: set[str]) -> set[str
                 raise ValueError("Truncated geodata")
             name = _category_name(payload)
             if name in norm:
-                output_bytes += 1 + length + 5
+                output_bytes += 1 + _varint_len(length) + length
                 if output_bytes > MAX_BYTES:
                     raise ValueError("Selected geodata exceeds 64 MiB")
                 _write_varint(dst, 10)
@@ -248,7 +256,9 @@ def prepare_config_geodata(
     for name, requested in grouped.items():
         cats = {r[2].lstrip("!").split("@", 1)[0].upper() for r in requested}
         custom_name = overrides.get(name)
-        if custom_name and valid_filename(custom_name):
+        if custom_name:
+            if not valid_filename(custom_name):
+                raise ValueError(f"Invalid custom geodata filename: {custom_name}")
             custom = runtime_dir / custom_name
             if not custom.is_file() or not (1 <= custom.stat().st_size <= MAX_SOURCE_BYTES):
                 raise OSError("Custom geodata file is missing or too large")

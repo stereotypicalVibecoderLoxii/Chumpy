@@ -375,6 +375,7 @@ def _outbound_to_profile(ob: dict) -> Profile | None:
         res = settings.get("reserved") or []
         return Profile(
             type=ptype,
+            remarks=str(ob.get("tag") or ""),
             server=host,
             server_port=port,
             wg_secret_key=secret,

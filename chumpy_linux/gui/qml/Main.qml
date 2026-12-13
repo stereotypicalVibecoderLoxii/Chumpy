@@ -5,7 +5,7 @@ import "Components"
 
 ApplicationWindow {
     id: win
-    visible: true
+    visible: typeof startVisible !== "undefined" ? startVisible : true
     width: 960
     height: 680
     minimumWidth: 340
@@ -18,6 +18,7 @@ ApplicationWindow {
     property int selectedTab: 0         // 0=Home, 1=Servers, 2=Stats
     property bool settingsOpen: false
     property int selectedCategory: 0    // 0=Interface, 1=Connection, 2=About
+    property bool keyboardNavActive: false
 
     readonly property bool forceCompact: chumpy.uiSettings.compactLayout === true
     readonly property bool isWideTile: !forceCompact && width >= 720
@@ -29,7 +30,23 @@ ApplicationWindow {
         return isSmallTile
     }
     readonly property bool slowMotion: chumpy.uiSettings.slowAnimations === true
-    readonly property real surfaceOpacity: chumpy.uiSettings.surfaceOpacity || 1.0
+    readonly property real surfaceOpacity: chumpy.uiSettings.surfaceOpacity !== undefined ? chumpy.uiSettings.surfaceOpacity : 1.0
+
+    function isTextInputFocused() {
+        return Boolean(win.activeFocusItem && win.activeFocusItem.readOnly === false)
+    }
+
+    function activeServersPane() {
+        return win.isWideTile ? serversPaneWide : serversPaneSingle
+    }
+
+    function activeSettingsPane() {
+        return win.isWideTile ? settingsPaneWide : settingsPaneSingle
+    }
+
+    function hasModalOpen() {
+        return routingDlg.opened || wpDlg.opened || activeServersPane().hasOverlayOpen() || activeSettingsPane().hasOverlayOpen()
+    }
 
     // Minimize cleanly to tray on close when tray is enabled (ideal for Hyprland/Wayland).
     onClosing: function(close) {
@@ -57,47 +74,87 @@ ApplicationWindow {
     }
 
     // Tiling-WM Keyboard-First Shortcuts!
-    Shortcut { sequence: "Ctrl+1"; onActivated: { win.settingsOpen = false; win.selectedTab = 0 } }
-    Shortcut { sequence: "Alt+1"; onActivated: { win.settingsOpen = false; win.selectedTab = 0 } }
-    Shortcut { sequence: "Ctrl+2"; onActivated: { win.settingsOpen = false; win.selectedTab = 1 } }
-    Shortcut { sequence: "Alt+2"; onActivated: { win.settingsOpen = false; win.selectedTab = 1 } }
-    Shortcut { sequence: "Ctrl+3"; onActivated: { win.settingsOpen = false; win.selectedTab = 2 } }
-    Shortcut { sequence: "Alt+3"; onActivated: { win.settingsOpen = false; win.selectedTab = 2 } }
-    Shortcut { sequence: "Ctrl+4"; onActivated: { win.settingsOpen = true; win.selectedCategory = 0 } }
-    Shortcut { sequence: "Alt+4"; onActivated: { win.settingsOpen = true; win.selectedCategory = 0 } }
-    Shortcut { sequence: "Ctrl+Return"; onActivated: chumpy.toggleConnection() }
+    Shortcut { sequence: "Ctrl+1"; enabled: chumpy.hasAnyProfiles; onActivated: { win.settingsOpen = false; win.selectedTab = 0 } }
+    Shortcut { sequence: "Alt+1"; enabled: chumpy.hasAnyProfiles; onActivated: { win.settingsOpen = false; win.selectedTab = 0 } }
+    Shortcut { sequence: "Ctrl+2"; enabled: chumpy.hasAnyProfiles; onActivated: { win.settingsOpen = false; win.selectedTab = 1 } }
+    Shortcut { sequence: "Alt+2"; enabled: chumpy.hasAnyProfiles; onActivated: { win.settingsOpen = false; win.selectedTab = 1 } }
+    Shortcut { sequence: "Ctrl+3"; enabled: chumpy.hasAnyProfiles; onActivated: { win.settingsOpen = false; win.selectedTab = 2 } }
+    Shortcut { sequence: "Alt+3"; enabled: chumpy.hasAnyProfiles; onActivated: { win.settingsOpen = false; win.selectedTab = 2 } }
+    Shortcut { sequence: "Ctrl+4"; enabled: chumpy.hasAnyProfiles; onActivated: { win.settingsOpen = true; win.selectedCategory = 0 } }
+    Shortcut { sequence: "Alt+4"; enabled: chumpy.hasAnyProfiles; onActivated: { win.settingsOpen = true; win.selectedCategory = 0 } }
+    Shortcut { sequence: "Ctrl+Return"; enabled: chumpy.hasAnyProfiles; onActivated: chumpy.toggleConnection() }
+    Shortcut { sequence: "Space"; enabled: chumpy.hasAnyProfiles && !win.isTextInputFocused() && !win.hasModalOpen(); onActivated: chumpy.toggleConnection() }
     Shortcut {
         sequence: "Ctrl+M"
+        enabled: chumpy.hasAnyProfiles
         onActivated: {
             var order = ["TUN", "PROXY", "MIXED"]
             var next = order[(order.indexOf(chumpy.tunnelMode) + 1) % order.length]
             chumpy.setTunnelMode(next)
         }
     }
-    Shortcut { sequence: "Ctrl+R"; onActivated: chumpy.pingAllServers() }
-    Shortcut { sequence: "F5"; onActivated: chumpy.refreshActiveSubscription() }
+    Shortcut { sequence: "Ctrl+R"; enabled: chumpy.hasAnyProfiles; onActivated: chumpy.pingAllServers() }
+    Shortcut { sequence: "F5"; enabled: chumpy.hasAnyProfiles; onActivated: chumpy.refreshActiveSubscription() }
+    Shortcut {
+        sequence: "J"
+        enabled: chumpy.hasAnyProfiles && !win.isTextInputFocused() && !win.hasModalOpen() && !win.settingsOpen && (win.isWideTile ? win.selectedTab <= 1 : win.selectedTab === 1)
+        onActivated: {
+            win.keyboardNavActive = true
+            win.activeServersPane().moveKeyboardCursor(1)
+        }
+    }
+    Shortcut {
+        sequence: "Down"
+        enabled: chumpy.hasAnyProfiles && !win.isTextInputFocused() && !win.hasModalOpen() && !win.settingsOpen && (win.isWideTile ? win.selectedTab <= 1 : win.selectedTab === 1)
+        onActivated: {
+            win.keyboardNavActive = true
+            win.activeServersPane().moveKeyboardCursor(1)
+        }
+    }
+    Shortcut {
+        sequence: "K"
+        enabled: chumpy.hasAnyProfiles && !win.isTextInputFocused() && !win.hasModalOpen() && !win.settingsOpen && (win.isWideTile ? win.selectedTab <= 1 : win.selectedTab === 1)
+        onActivated: {
+            win.keyboardNavActive = true
+            win.activeServersPane().moveKeyboardCursor(-1)
+        }
+    }
+    Shortcut {
+        sequence: "Up"
+        enabled: chumpy.hasAnyProfiles && !win.isTextInputFocused() && !win.hasModalOpen() && !win.settingsOpen && (win.isWideTile ? win.selectedTab <= 1 : win.selectedTab === 1)
+        onActivated: {
+            win.keyboardNavActive = true
+            win.activeServersPane().moveKeyboardCursor(-1)
+        }
+    }
+    Shortcut {
+        sequence: "Return"
+        enabled: win.keyboardNavActive && chumpy.hasAnyProfiles && !win.isTextInputFocused() && !win.hasModalOpen() && !win.settingsOpen && (win.isWideTile ? win.selectedTab <= 1 : win.selectedTab === 1)
+        onActivated: win.activeServersPane().activateKeyboardCursor()
+    }
     Shortcut {
         sequence: "Escape"
         onActivated: {
             if (routingDlg.opened) routingDlg.close()
             else if (wpDlg.opened) wpDlg.close()
-            else if (serversPaneWide.dropdownOpen) serversPaneWide.dropdownOpen = false
-            else if (serversPaneSingle.dropdownOpen) serversPaneSingle.dropdownOpen = false
+            else if (win.activeServersPane().closeTopOverlay()) {}
+            else if (win.activeSettingsPane().closeTopOverlay()) {}
             else if (win.settingsOpen) win.settingsOpen = false
         }
     }
-    Shortcut { sequence: "Ctrl+Q"; onActivated: Qt.quit() }
+    Shortcut { sequence: "Ctrl+Q"; onActivated: chumpy.requestQuit() }
 
     // Full-window Wallpaper Backdrop.
     WallpaperBackdrop {
+        id: wpBackdrop
         anchors.fill: parent
         wallpaperUrl: chumpy.wallpaperUrl
         onHome: win.isWideTile || (!win.settingsOpen && win.selectedTab === 0)
         tunnelUp: chumpy.tunnelState === "UP"
         grayscaleOffline: chumpy.uiSettings.grayscaleOffline === true
-        dimHome: chumpy.uiSettings.wallpaperDim || 0.4
-        dimScreens: chumpy.uiSettings.wallpaperDimScreens || 0.5
-        blurAmount: chumpy.uiSettings.wallpaperBlur || 0.25
+        dimHome: chumpy.uiSettings.wallpaperDim !== undefined ? chumpy.uiSettings.wallpaperDim : 0.4
+        dimScreens: chumpy.uiSettings.wallpaperDimScreens !== undefined ? chumpy.uiSettings.wallpaperDimScreens : 0.5
+        blurAmount: chumpy.uiSettings.wallpaperBlur !== undefined ? chumpy.uiSettings.wallpaperBlur : 0.25
         dimTone: chumpy.uiSettings.wallpaperDimTone || "AUTO"
         darkTheme: chumpy.darkTheme
         offsetX: chumpy.uiSettings.wallpaperOffsetX || 0.0
@@ -150,9 +207,10 @@ ApplicationWindow {
                     selectedCategory: win.selectedCategory
                     classicBar: win.useClassicBar
                     frostedBlur: chumpy.uiSettings.navigationBarBlur === true
-                    blurIntensity: chumpy.uiSettings.navigationBarBlurIntensity || 0.60
+                    blurIntensity: chumpy.uiSettings.navigationBarBlurIntensity !== undefined ? chumpy.uiSettings.navigationBarBlurIntensity : 0.60
                     surfaceOpacity: win.surfaceOpacity
                     slowMotion: win.slowMotion
+                    backdropSource: wpBackdrop
                     onTabSelected: function(idx) {
                         win.settingsOpen = false
                         // In two-pane mode, Home is already on the left; clicking Home shows Servers on right.
@@ -180,6 +238,7 @@ ApplicationWindow {
                     id: serversPaneWide
                     anchors.fill: parent
                     bottomReserve: 16
+                    keyboardActive: win.keyboardNavActive
                     visible: !win.settingsOpen && win.selectedTab <= 1
                 }
 
@@ -190,6 +249,7 @@ ApplicationWindow {
                 }
 
                 SettingsPane {
+                    id: settingsPaneWide
                     anchors.fill: parent
                     bottomReserve: 16
                     category: win.selectedCategory
@@ -219,6 +279,7 @@ ApplicationWindow {
             id: serversPaneSingle
             anchors.fill: parent
             bottomReserve: barSingle.height + 14
+            keyboardActive: win.keyboardNavActive
             visible: !win.settingsOpen && win.selectedTab === 1
         }
 
@@ -229,6 +290,7 @@ ApplicationWindow {
         }
 
         SettingsPane {
+            id: settingsPaneSingle
             anchors.fill: parent
             bottomReserve: barSingle.height + 14
             category: win.selectedCategory
@@ -248,9 +310,10 @@ ApplicationWindow {
             selectedCategory: win.selectedCategory
             classicBar: win.useClassicBar
             frostedBlur: chumpy.uiSettings.navigationBarBlur === true
-            blurIntensity: chumpy.uiSettings.navigationBarBlurIntensity || 0.60
+            blurIntensity: chumpy.uiSettings.navigationBarBlurIntensity !== undefined ? chumpy.uiSettings.navigationBarBlurIntensity : 0.60
             surfaceOpacity: win.surfaceOpacity
             slowMotion: win.slowMotion
+            backdropSource: wpBackdrop
             onTabSelected: function(idx) { win.settingsOpen = false; win.selectedTab = idx }
             onSettingsToggled: function(open) { win.settingsOpen = open }
             onCategorySelected: function(cat) { win.selectedCategory = cat }
@@ -277,34 +340,6 @@ ApplicationWindow {
             font.pixelSize: 13
             elide: Text.ElideRight
             width: Math.min(win.width - 80, implicitWidth)
-        }
-    }
-
-    // Global keyboard handler for server list navigation (J/K/Up/Down/Space).
-    Item {
-        anchors.fill: parent
-        focus: true
-        Keys.onPressed: function(event) {
-            if (win.activeFocusItem && typeof win.activeFocusItem.text === "string" && win.activeFocusItem.readOnly === false) {
-                return
-            }
-            if (event.key === Qt.Key_J || event.key === Qt.Key_Down) {
-                if (win.isWideTile && !win.settingsOpen && win.selectedTab <= 1) {
-                    serversPaneWide.moveKeyboardCursor(1)
-                    event.accepted = true
-                } else if (!win.isWideTile && !win.settingsOpen && win.selectedTab === 1) {
-                    serversPaneSingle.moveKeyboardCursor(1)
-                    event.accepted = true
-                }
-            } else if (event.key === Qt.Key_K || event.key === Qt.Key_Up) {
-                if (win.isWideTile && !win.settingsOpen && win.selectedTab <= 1) {
-                    serversPaneWide.moveKeyboardCursor(-1)
-                    event.accepted = true
-                } else if (!win.isWideTile && !win.settingsOpen && win.selectedTab === 1) {
-                    serversPaneSingle.moveKeyboardCursor(-1)
-                    event.accepted = true
-                }
-            }
         }
     }
 

@@ -144,3 +144,33 @@ def test_parse_socks_and_http_proxy():
     assert h.security == "tls"
     assert h.username == "alice"
     assert h.password == "bob"
+
+
+def test_parse_vmess_allow_insecure_variants_and_ss_legacy_plugin():
+    import base64
+    import json
+
+    for extra in ({"allowInsecure": True}, {"insecure": True}, {"insecure": 1}):
+        payload = {
+            "v": "2",
+            "ps": "Insecure",
+            "add": "v.example.com",
+            "port": "443",
+            "id": "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee",
+            "net": "tcp",
+            "tls": "tls",
+            **extra,
+        }
+        p = parse_link("vmess://" + base64.b64encode(json.dumps(payload).encode()).decode())
+        assert p is not None and p.allow_insecure is True
+
+    # Legacy SIP002 / base64 with trailing plugin query must still parse.
+    legacy = base64.b64encode(b"aes-256-gcm:secret@1.2.3.4:8388").decode()
+    ss = parse_link(f"ss://{legacy}?plugin=obfs-local%3Bobfs%3Dhttp%3Bobfs-host%3Dcdn.test#LegacyPlug")
+    assert ss is not None
+    assert ss.server == "1.2.3.4"
+    assert ss.server_port == 8388
+    assert ss.password == "secret"
+    assert ss.header_type == "http"
+    assert ss.host == "cdn.test"
+

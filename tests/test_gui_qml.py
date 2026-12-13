@@ -96,12 +96,113 @@ def test_qml_main_loads_cleanly_offscreen(monkeypatch, tmp_path):
             win.setProperty("selectedCategory", cat)
             app.processEvents()
         win.setProperty("settingsOpen", False)
-        win.setWidth(380)
+        win.setWidth(340)
         app.processEvents()
+
+        # Exercise modal dialogs & theme variants cleanly without QML Basic-style / binding errors.
+        for tm in ("LIGHT", "DARK", "AMOLED"):
+            bridge.updateUiSetting("themeMode", tm)
+            app.processEvents()
+        for child in win.children():
+            cname = type(child).__name__
+            if hasattr(child, "open") and hasattr(child, "close"):
+                child.open()
+                app.processEvents()
+                child.close()
+                app.processEvents()
+
         assert not warnings_list, f"QML warnings emitted: {warnings_list}"
     finally:
+        bridge.controller.shutdown()
         engine.clearComponentCache()
         for obj in engine.rootObjects():
             obj.deleteLater()
         app.processEvents()
+        del engine
         storage.close()
+
+
+def test_qml_welcome_pane_and_ipc_validation(tmp_path):
+    app = QtWidgets.QApplication.instance() or QtWidgets.QApplication(["chumpy-test"])
+    QtQuickControls2.QQuickStyle.setStyle("Basic")
+    root_dir = Path(__file__).resolve().parent.parent
+    assets_dir = root_dir / "assets"
+    qml_dir = root_dir / "chumpy_linux" / "gui" / "qml"
+
+    store = ChumpyStorage(data_dir=tmp_path / "dw", config_dir=tmp_path / "cw")
+    bridge = ChumpyBridge(storage=store, assets_dir=assets_dir)
+    engine = QtQml.QQmlApplicationEngine()
+    warnings_list: list[str] = []
+    engine.warnings.connect(lambda warns: warnings_list.extend(w.toString() for w in warns))
+    engine.rootContext().setContextProperty("chumpy", bridge)
+    engine.rootContext().setContextProperty("assetsDirUrl", assets_dir.as_uri())
+    engine.rootContext().setContextProperty("startVisible", True)
+    engine.load(QtCore.QUrl.fromLocalFile(str(qml_dir / "Main.qml")))
+    try:
+        assert len(engine.rootObjects()) == 1
+        assert bridge.hasAnyProfiles is False
+        app.processEvents()
+        assert bridge.handle_ipc_command({"cmd": "connect"})["ok"] is False
+        assert bridge.handle_ipc_command({"cmd": "add", "value": "  "})["ok"] is False
+        assert not warnings_list, f"QML warnings in WelcomePane: {warnings_list}"
+    finally:
+        bridge.controller.shutdown()
+        engine.clearComponentCache()
+        for obj in engine.rootObjects():
+            obj.deleteLater()
+        app.processEvents()
+        del engine
+        store.close()
+
+
+def test_i18n_parity_and_backdrop_dim_tone_and_zero_percent(tmp_path):
+    from chumpy_linux.core.models import DimTone
+    from chumpy_linux.gui.i18n import STRINGS
+    from chumpy_linux.gui.tray import ChumpyTray
+
+    assert set(STRINGS["ru"].keys()) == set(STRINGS["en"].keys())
+
+    app = QtWidgets.QApplication.instance() or QtWidgets.QApplication(["chumpy-test"])
+    assets_dir = Path(__file__).resolve().parent.parent / "assets"
+    store = ChumpyStorage(data_dir=tmp_path / "d", config_dir=tmp_path / "c")
+    # Prepare fake wallpaper so backdropColors computes wallpaper contrast rules.
+    img = Image.new("RGB", (32, 32), (220, 220, 220))
+    wp_path = store.wallpapers_dir / "current-1.png"
+    img.save(wp_path)
+
+    bridge = ChumpyBridge(storage=store, assets_dir=assets_dir)
+    # DimTone.LIGHT + wallpaper_text_dark=True => light scheme (force_dark=False -> dark text on light scrim)
+    bridge.updateUiSetting("wallpaperDimTone", "LIGHT")
+    bridge.updateUiSetting("wallpaperTextDark", True)
+    assert bridge.backdropColors["background"] > "#DDEEFF"
+    assert bridge.backdropColors["onSurface"] < "#333333"
+    # DimTone.AUTO + ThemeMode.LIGHT => light scheme
+    bridge.updateUiSetting("wallpaperDimTone", "AUTO")
+    bridge.updateUiSetting("themeMode", "LIGHT")
+    assert bridge.backdropColors["background"] > "#DDEEFF"
+    assert bridge.backdropColors["onSurface"] < "#333333"
+
+    # Zero-percent wallpaper settings survive persistence and bridge export.
+    bridge.updateUiSetting("wallpaperDim", 0.0)
+    bridge.updateUiSetting("wallpaperDimScreens", 0.0)
+    bridge.updateUiSetting("wallpaperBlur", 0.0)
+    assert bridge.uiSettings["wallpaperDim"] == 0.0
+    assert bridge.uiSettings["wallpaperDimScreens"] == 0.0
+    assert bridge.uiSettings["wallpaperBlur"] == 0.0
+
+    # Tray rebuilds do not leak child QMenu objects.
+    tray = ChumpyTray(assets_dir / "icon.svg")
+    for idx in range(6):
+        tray.update_state("UP" if idx % 2 else "DOWN", "TUN", f"S{idx}", "#6FACED", [], "ru")
+    submenus = [c for c in tray._menu.children() if isinstance(c, QtWidgets.QMenu)]
+    assert len(submenus) <= 1
+
+    # saveCustomRouting preserves geodata_revision increment & custom flags; importGeodataFile returns bool.
+    assert bridge.importGeodataFile("geosite", str(tmp_path / "missing.dat")) is False
+    assert bridge.importGeodataFile("geosite", str(assets_dir / "geo" / "geosite.dat")) is True
+    bridge.saveCustomRouting({"enabled": True, "blockedText": "ads.com", "customGeosite": True})
+    assert bridge.connSettings["customRouting"]["customGeosite"] is True
+
+    bridge.controller.shutdown()
+    store.close()
+

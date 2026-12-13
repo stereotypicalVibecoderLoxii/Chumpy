@@ -79,7 +79,7 @@ def happ_fingerprint(settings: UiSettings) -> Fingerprint | None:
         os=settings.happ_os.strip() or DEFAULT_OS,
         os_version=settings.happ_os_version.strip() or default_os_version(),
         device_model=settings.happ_device_model.strip() or default_device_model(),
-        locale=settings.happ_locale.strip() or DEFAULT_LOCALE,
+        locale=settings.happ_locale.strip() or default_locale(),
         user_id=settings.happ_user_id.strip() or random_user_id(),
         hwid=settings.happ_hwid.strip() or random_hwid(),
         incy=incy,

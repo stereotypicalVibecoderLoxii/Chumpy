@@ -28,6 +28,11 @@ Flickable {
             lossCanvas.requestPaint()
             weekCanvas.requestPaint()
         }
+        function onSettingsChanged() {
+            trafficCanvas.requestPaint()
+            lossCanvas.requestPaint()
+            weekCanvas.requestPaint()
+        }
     }
 
     Column {
@@ -125,7 +130,7 @@ Flickable {
                             }
 
                             ctx.fillStyle = colors.onSurfaceVariant.toString()
-                            ctx.font = "11px Inter"
+                            ctx.font = "11px " + (chumpy.activeFontFamily || "Inter")
                             ctx.textAlign = "center"
                             ctx.fillText(d.label, j * colW + colW / 2, height - 4)
                         }
@@ -163,7 +168,8 @@ Flickable {
                     }
                 }
 
-                Row {
+                Flow {
+                    width: parent.width
                     spacing: 16
                     Text {
                         text: "↓ " + (stats.rxSpeedText || "0 B/s") + " (" + (stats.sessionRxText || "0 B") + ")"
@@ -190,7 +196,7 @@ Flickable {
                         var samples = root.stats.samples || []
                         if (samples.length < 2) {
                             ctx.fillStyle = colors.onSurfaceVariant.toString()
-                            ctx.font = "12px Inter"
+                            ctx.font = "12px " + (chumpy.activeFontFamily || "Inter")
                             ctx.textAlign = "center"
                             ctx.fillText(strings.stats_waiting || "Ждём данных…", width / 2, height / 2)
                             return
@@ -273,7 +279,7 @@ Flickable {
                         var buckets = root.stats.losses || []
                         if (!buckets.length) {
                             ctx.fillStyle = colors.onSurfaceVariant.toString()
-                            ctx.font = "12px Inter"
+                            ctx.font = "12px " + (chumpy.activeFontFamily || "Inter")
                             ctx.textAlign = "center"
                             ctx.fillText("0% · " + (strings.stats_waiting || "OK"), width / 2, height / 2)
                             return
@@ -339,24 +345,32 @@ Flickable {
                         MouseArea {
                             anchors.fill: parent
                             cursorShape: Qt.PointingHandCursor
-                            onClicked: root.logsOpen = !root.logsOpen
+                            onClicked: {
+                                root.logsOpen = !root.logsOpen
+                                chumpy.setLogsOpen(root.logsOpen)
+                            }
                         }
                     }
                 }
 
-                TextArea {
+                ScrollView {
                     visible: root.logsOpen
                     width: parent.width
                     height: 190
-                    readOnly: true
-                    text: chumpy.coreLogs !== "" ? chumpy.coreLogs : (strings.stats_core_logs_empty || "")
-                    color: colors.onSurfaceVariant
-                    font.family: "monospace"
-                    font.pixelSize: 11
-                    wrapMode: TextArea.Wrap
-                    background: Rectangle {
-                        radius: 14
-                        color: colors.surfaceContainerLow
+                    clip: true
+
+                    TextArea {
+                        width: parent.width
+                        readOnly: true
+                        text: chumpy.coreLogs !== "" ? chumpy.coreLogs : (strings.stats_core_logs_empty || "")
+                        color: colors.onSurfaceVariant
+                        font.family: "monospace"
+                        font.pixelSize: 11
+                        wrapMode: TextArea.Wrap
+                        background: Rectangle {
+                            radius: 14
+                            color: colors.surfaceContainerLow
+                        }
                     }
                 }
             }

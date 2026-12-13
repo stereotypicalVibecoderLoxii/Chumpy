@@ -144,7 +144,7 @@ Item {
                     width: parent.width
                     radius: 22
                     color: rgbaWithOpacity(colors.errorContainer, root.surfaceOpacity)
-                    implicitHeight: errCol.implicitHeight + 24
+                    implicitHeight: errCol.implicitHeight + 28
 
                     Column {
                         id: errCol
@@ -170,10 +170,12 @@ Item {
                         }
 
                         Text {
-                            text: strings.stats_core_logs || "См. Статистика → Логи ядра"
+                            width: errCol.width
+                            text: strings.stats_core_logs_hint || "См. Статистика → Логи ядра"
                             color: colors.onErrorContainer
-                            opacity: 0.8
+                            opacity: 0.85
                             font.pixelSize: 11
+                            elide: Text.ElideRight
                             MouseArea {
                                 anchors.fill: parent
                                 cursorShape: Qt.PointingHandCursor
@@ -208,7 +210,7 @@ Item {
 
                         Column {
                             anchors.verticalCenter: parent.verticalCenter
-                            width: parent.width - 80
+                            width: parent.width - 88
                             spacing: 2
 
                             Text {

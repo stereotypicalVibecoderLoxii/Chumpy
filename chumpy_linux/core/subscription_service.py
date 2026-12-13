@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import hashlib
+import os
+import threading
 import time
 import uuid
 from dataclasses import replace
 from pathlib import Path
-from urllib.parse import urlsplit
+from urllib.parse import unquote, urlsplit
 
 import requests
 
@@ -23,11 +25,21 @@ MAX_LOGO_BYTES = 2 * 1024 * 1024
 
 
 def parse_chumpy_deeplink(raw: str) -> str | None:
-    """Extract subscription HTTP(S) URL from chumpy://add/<url>."""
+    """Extract subscription HTTP(S) URL or proxy share link from chumpy://add/<target>."""
     text = raw.strip()
-    if text.lower().startswith("chumpy://add/"):
-        target = text[len("chumpy://add/") :].strip()
-        return web_url(target)
+    low = text.lower()
+    for prefix in ("chumpy://add/", "chumpy://import/"):
+        if low.startswith(prefix):
+            target = text[len(prefix) :].strip()
+            if not target:
+                return None
+            decoded = unquote(target).strip() if "://" not in target else target
+            w = web_url(decoded)
+            if w is not None:
+                return w
+            if "://" in decoded:
+                return decoded
+            return None
     return None
 
 
@@ -76,7 +88,12 @@ def download_file(
         timeout=45.0,
     )
     dest.parent.mkdir(parents=True, exist_ok=True)
-    dest.write_bytes(data)
+    tmp = dest.with_name(f".{dest.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+    try:
+        tmp.write_bytes(data)
+        os.replace(tmp, dest)
+    finally:
+        tmp.unlink(missing_ok=True)
 
 
 class SubscriptionService:
@@ -236,9 +253,12 @@ class SubscriptionService:
             ext = ".svg" if is_svg else ".img"
             digest = hashlib.sha256(cleaned.encode()).hexdigest()[:12]
             path = self.storage.logos_dir / f"{sub.id}-{digest}{ext}"
-            tmp = path.with_suffix(path.suffix + ".tmp")
-            tmp.write_bytes(data)
-            tmp.replace(path)
+            tmp = path.with_name(f".{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+            try:
+                tmp.write_bytes(data)
+                os.replace(tmp, path)
+            finally:
+                tmp.unlink(missing_ok=True)
             if sub.logo_path and sub.logo_path != str(path):
                 Path(sub.logo_path).unlink(missing_ok=True)
             return str(path)

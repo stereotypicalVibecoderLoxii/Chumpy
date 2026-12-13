@@ -13,7 +13,29 @@ Item {
 
     property bool dropdownOpen: false
     property bool addOpen: false
+    property bool keyboardActive: false
     property int keyboardIndex: 0
+    property var activeRowMenu: null
+
+    function hasOverlayOpen() {
+        return qrPopup.opened || activeRowMenu !== null || dropdownOpen
+    }
+
+    function closeTopOverlay() {
+        if (qrPopup.opened) {
+            qrPopup.close()
+            return true
+        }
+        if (activeRowMenu !== null) {
+            activeRowMenu.close()
+            return true
+        }
+        if (dropdownOpen) {
+            dropdownOpen = false
+            return true
+        }
+        return false
+    }
 
     function rgbaWithOpacity(hex, alpha) {
         var c = Qt.color(hex)
@@ -57,12 +79,16 @@ Item {
             qrDialogSource = imgUrl
             qrPopup.open()
         }
+        function onImportSucceeded() {
+            addInput.text = ""
+            root.dropdownOpen = false
+        }
     }
 
     Popup {
         id: qrPopup
         anchors.centerIn: parent
-        width: 300
+        width: Math.min(300, parent ? parent.width - 24 : 300)
         modal: true
         background: Rectangle {
             radius: 28
@@ -87,8 +113,10 @@ Item {
                 source: qrDialogSource
                 fillMode: Image.PreserveAspectFit
             }
-            Button {
+            M3Button {
                 anchors.horizontalCenter: parent.horizontalCenter
+                colors: root.colors
+                tonal: true
                 text: strings.close || "Закрыть"
                 onClicked: qrPopup.close()
             }
@@ -175,7 +203,7 @@ Item {
 
                         Column {
                             anchors.verticalCenter: parent.verticalCenter
-                            width: parent.width - 144
+                            width: parent.width - 44 - 38 - (curSub.isStandalone === true ? 24 : 74)
                             spacing: 3
 
                             Text {
@@ -413,8 +441,6 @@ Item {
                                     onAccepted: {
                                         if (text.trim() !== "") {
                                             chumpy.addSubscriptionOrImport(text)
-                                            text = ""
-                                            root.dropdownOpen = false
                                         }
                                     }
                                 }
@@ -443,8 +469,6 @@ Item {
                                                 if (clip.trim() !== "") addInput.text = clip
                                             } else {
                                                 chumpy.addSubscriptionOrImport(addInput.text)
-                                                addInput.text = ""
-                                                root.dropdownOpen = false
                                             }
                                         }
                                     }
@@ -490,13 +514,14 @@ Item {
                 }
             }
 
-            // Search + Sort + Ping All + Concealed bar.
-            Row {
+            // Search + Sort + Ping All bar (responsive wrap on narrow tiling panes).
+            Flow {
                 width: parent.width
                 spacing: 8
 
                 Rectangle {
-                    width: parent.width - pingAllBtn.width - sortChip.width - 16
+                    readonly property bool wrapControls: listView.width < 430
+                    width: wrapControls ? parent.width : Math.max(120, parent.width - pingAllBtn.width - sortChip.width - 16)
                     height: 36
                     radius: 18
                     color: rgbaWithOpacity(colors.surfaceContainer, root.surfaceOpacity)
@@ -515,14 +540,23 @@ Item {
                         }
 
                         TextField {
+                            id: searchField
                             anchors.verticalCenter: parent.verticalCenter
-                            width: parent.width - 24
+                            width: Math.max(40, parent.width - 24)
                             placeholderText: strings.servers_search || "Поиск…"
                             placeholderTextColor: colors.onSurfaceVariant
                             color: colors.onSurface
                             font.pixelSize: 13
                             background: Item {}
                             onTextChanged: chumpy.setSearchQuery(text)
+                            Connections {
+                                target: chumpy
+                                function onDataChanged() {
+                                    if (!searchField.activeFocus && searchField.text !== chumpy.searchQuery) {
+                                        searchField.text = chumpy.searchQuery
+                                    }
+                                }
+                            }
                         }
                     }
                 }
@@ -603,7 +637,7 @@ Item {
             readonly property bool isFirst: index === 0
             readonly property bool isLast: index === listView.count - 1
             readonly property bool isSelected: modelData.selected === true
-            readonly property bool isFocusedRow: root.activeFocus && index === root.keyboardIndex
+            readonly property bool isFocusedRow: root.keyboardActive && root.visible && index === root.keyboardIndex
 
             Rectangle {
                 id: cardRect
@@ -667,7 +701,7 @@ Item {
 
                     Column {
                         anchors.verticalCenter: parent.verticalCenter
-                        width: parent.width - 154 - (modelData.pinned ? 24 : 0)
+                        width: Math.max(60, parent.width - 170 - (modelData.pinned ? 28 : 0))
                         spacing: 2
 
                         Text {
@@ -738,31 +772,58 @@ Item {
                     onPressAndHold: rowMenu.open()
                 }
 
+                component M3MenuItem: MenuItem {
+                    id: mi
+                    height: visible ? 38 : 0
+                    implicitHeight: visible ? 38 : 0
+                    contentItem: Text {
+                        text: mi.text
+                        color: mi.highlighted ? root.colors.onSecondaryContainer : root.colors.onSurface
+                        font.pixelSize: 13
+                        verticalAlignment: Text.AlignVCenter
+                        leftPadding: 12
+                        rightPadding: 12
+                    }
+                    background: Rectangle {
+                        radius: 10
+                        color: mi.highlighted ? root.colors.secondaryContainer : "transparent"
+                    }
+                }
+
                 Menu {
                     id: rowMenu
-                    MenuItem {
+                    onAboutToShow: root.activeRowMenu = rowMenu
+                    onClosed: if (root.activeRowMenu === rowMenu) root.activeRowMenu = null
+                    background: Rectangle {
+                        implicitWidth: 185
+                        radius: 16
+                        color: root.colors.surfaceContainerHigh
+                        border.width: 1
+                        border.color: root.colors.outlineVariant
+                    }
+                    M3MenuItem {
                         text: modelData.pinned ? (strings.card_unpin || "Открепить") : (strings.card_pin || "Закрепить")
                         onTriggered: chumpy.toggleProfilePinned(modelData.id)
                     }
-                    MenuItem {
+                    M3MenuItem {
                         text: strings.card_ping || "Пинг"
                         onTriggered: chumpy.pingServer(modelData.id)
                     }
-                    MenuItem {
+                    M3MenuItem {
                         text: modelData.concealed ? (strings.card_show || "Показать") : (strings.card_hide || "Скрыть")
                         onTriggered: chumpy.toggleProfileConcealed(modelData.id)
                     }
-                    MenuItem {
+                    M3MenuItem {
                         visible: modelData.hasSourceLink
                         text: strings.card_copy || "Копировать URL"
                         onTriggered: chumpy.copyText(modelData.sourceLink)
                     }
-                    MenuItem {
+                    M3MenuItem {
                         visible: modelData.hasSourceLink
                         text: strings.card_qr || "QR-код"
                         onTriggered: chumpy.generateProfileQr(modelData.id)
                     }
-                    MenuItem {
+                    M3MenuItem {
                         visible: modelData.isStandalone
                         text: strings.card_delete || "Удалить"
                         onTriggered: chumpy.deleteProfile(modelData.id)

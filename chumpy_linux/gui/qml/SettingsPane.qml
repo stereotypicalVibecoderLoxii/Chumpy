@@ -20,6 +20,18 @@ Flickable {
     readonly property var conn: chumpy.connSettings
     property bool spoofExpanded: false
 
+    function hasOverlayOpen() {
+        return customColorPopup.opened
+    }
+
+    function closeTopOverlay() {
+        if (customColorPopup.opened) {
+            customColorPopup.close()
+            return true
+        }
+        return false
+    }
+
     contentHeight: mainCol.implicitHeight + bottomReserve + 40
     clip: true
     boundsBehavior: Flickable.StopAtBounds
@@ -40,11 +52,14 @@ Flickable {
     Popup {
         id: customColorPopup
         anchors.centerIn: parent
-        width: 280
+        width: Math.min(290, parent ? parent.width - 24 : 290)
         modal: true
+        onOpened: hexField.text = ui.customAccentHex || "#6FACED"
         background: Rectangle {
             radius: 26
             color: colors.surfaceContainerHigh
+            border.width: 1
+            border.color: colors.outlineVariant
         }
         Column {
             width: parent.width
@@ -62,23 +77,31 @@ Flickable {
                     width: 40
                     height: 40
                     radius: 20
-                    color: "#" + hexField.text.replace("#", "")
+                    color: {
+                        var raw = "#" + hexField.text.replace("#", "").trim()
+                        return /^#[0-9A-Fa-f]{6}$/.test(raw) ? raw : (ui.customAccentHex || "#6FACED")
+                    }
                     border.width: 1
                     border.color: colors.outline
                 }
-                TextField {
+                M3TextField {
                     id: hexField
-                    width: 190
-                    text: ui.customAccentHex || "#6FACED"
+                    width: Math.max(120, parent.parent.width - 82)
+                    colors: root.colors
                     placeholderText: "#6FACED"
-                    color: colors.onSurface
                 }
             }
             Row {
                 anchors.right: parent.right
                 spacing: 8
-                Button { text: strings.cancel || "Отмена"; onClicked: customColorPopup.close() }
-                Button {
+                M3Button {
+                    colors: root.colors
+                    tonal: true
+                    text: strings.cancel || "Отмена"
+                    onClicked: customColorPopup.close()
+                }
+                M3Button {
+                    colors: root.colors
                     text: strings.save || "Сохранить"
                     onClicked: {
                         chumpy.setCustomAccentHex(hexField.text)
@@ -204,24 +227,37 @@ Flickable {
                         anchors.margins: 14
                         spacing: 10
 
+                        readonly property int btnSize: mainCol.width < 340 ? 36 : 44
+                        readonly property int rowW: btnSize * 4 + 18
+
                         Column {
                             anchors.verticalCenter: parent.verticalCenter
-                            width: parent.width - 210
+                            width: Math.max(40, parent.width - parent.rowW - 10)
                             Text {
+                                width: parent.width
                                 text: strings.settings_colors || "Цвета"
                                 color: colors.onSurface
                                 font.pixelSize: 15
+                                elide: Text.ElideRight
                             }
                             Text {
-                                text: ui.themeMode === "AMOLED" ? "AMOLED" : ui.themeMode
+                                width: parent.width
+                                readonly property var themeNames: ({
+                                    "SYSTEM": strings.settings_theme_system || "Авто",
+                                    "LIGHT": strings.settings_theme_light || "Светлая",
+                                    "DARK": strings.settings_theme_dark || "Тёмная",
+                                    "AMOLED": strings.settings_theme_amoled || "AMOLED"
+                                })
+                                text: themeNames[ui.themeMode] || ui.themeMode
                                 color: colors.onSurfaceVariant
                                 font.pixelSize: 12
+                                elide: Text.ElideRight
                             }
                         }
 
                         Row {
                             anchors.verticalCenter: parent.verticalCenter
-                            spacing: 8
+                            spacing: 6
                             Repeater {
                                 model: [
                                     { key: "SYSTEM", icon: "ic_brightness_auto" },
@@ -232,7 +268,9 @@ Flickable {
                                 delegate: Rectangle {
                                     required property var modelData
                                     readonly property bool sel: ui.themeMode === modelData.key
-                                    width: 44; height: 44; radius: 14
+                                    width: mainCol.width < 340 ? 36 : 44
+                                    height: width
+                                    radius: 14
                                     color: sel ? colors.primary : colors.secondaryContainer
 
                                     SvgIcon {
@@ -379,76 +417,89 @@ Flickable {
                 // Fonts picker row.
                 Rectangle {
                     width: parent.width
-                    height: 78
+                    implicitHeight: fontsWrapCol.implicitHeight + 24
                     topLeftRadius: 24; topRightRadius: 24
                     bottomLeftRadius: 4; bottomRightRadius: 4
                     color: rgbaWithOpacity(colors.surfaceContainer, root.surfaceOpacity)
 
-                    Row {
+                    Column {
+                        id: fontsWrapCol
                         anchors.fill: parent
-                        anchors.margins: 14
-                        spacing: 10
+                        anchors.margins: 12
+                        spacing: 6
 
-                        Flickable {
-                            width: parent.width - 54
-                            height: 48
-                            contentWidth: fontRow.implicitWidth
-                            clip: true
-                            anchors.verticalCenter: parent.verticalCenter
+                        Row {
+                            width: parent.width
+                            spacing: 10
 
-                            Row {
-                                id: fontRow
-                                spacing: 8
-                                Repeater {
-                                    model: chumpy.fontsModel
-                                    delegate: Rectangle {
-                                        required property var modelData
-                                        readonly property bool sel: ui.fontId === modelData.id
-                                        height: 46
-                                        width: Math.max(74, fTxt.implicitWidth + 24)
-                                        radius: 14
-                                        color: sel ? colors.primary : colors.secondaryContainer
+                            Flickable {
+                                width: parent.width - 54
+                                height: 48
+                                contentWidth: fontRow.implicitWidth
+                                clip: true
+                                anchors.verticalCenter: parent.verticalCenter
 
-                                        Text {
-                                            id: fTxt
-                                            anchors.centerIn: parent
-                                            text: modelData.name
-                                            color: sel ? colors.onPrimary : colors.onSecondaryContainer
-                                            font.pixelSize: 13
-                                            font.family: modelData.family
-                                        }
-                                        MouseArea {
-                                            anchors.fill: parent
-                                            acceptedButtons: Qt.LeftButton | Qt.RightButton
-                                            cursorShape: Qt.PointingHandCursor
-                                            onClicked: function(m) {
-                                                if (m.button === Qt.RightButton && modelData.removable) {
-                                                    chumpy.deleteFont(modelData.id)
-                                                } else {
-                                                    chumpy.updateUiSetting("fontId", modelData.id)
+                                Row {
+                                    id: fontRow
+                                    spacing: 8
+                                    Repeater {
+                                        model: chumpy.fontsModel
+                                        delegate: Rectangle {
+                                            required property var modelData
+                                            readonly property bool sel: ui.fontId === modelData.id
+                                            height: 46
+                                            width: Math.max(74, fTxt.implicitWidth + 24)
+                                            radius: 14
+                                            color: sel ? colors.primary : colors.secondaryContainer
+
+                                            Text {
+                                                id: fTxt
+                                                anchors.centerIn: parent
+                                                text: modelData.name
+                                                color: sel ? colors.onPrimary : colors.onSecondaryContainer
+                                                font.pixelSize: 13
+                                                font.family: modelData.family
+                                            }
+                                            MouseArea {
+                                                anchors.fill: parent
+                                                acceptedButtons: Qt.LeftButton | Qt.RightButton
+                                                cursorShape: Qt.PointingHandCursor
+                                                onClicked: function(m) {
+                                                    if (m.button === Qt.RightButton && modelData.removable) {
+                                                        chumpy.deleteFont(modelData.id)
+                                                    } else {
+                                                        chumpy.updateUiSetting("fontId", modelData.id)
+                                                    }
                                                 }
                                             }
                                         }
                                     }
                                 }
                             }
+
+                            Rectangle {
+                                width: 44; height: 46; radius: 14
+                                color: colors.secondaryContainer
+                                anchors.verticalCenter: parent.verticalCenter
+                                SvgIcon {
+                                    anchors.centerIn: parent
+                                    sourceName: "ic_add"
+                                    tintColor: colors.onSecondaryContainer
+                                    iconSize: 22
+                                }
+                                MouseArea {
+                                    anchors.fill: parent
+                                    cursorShape: Qt.PointingHandCursor
+                                    onClicked: fontImportDlg.open()
+                                }
+                            }
                         }
 
-                        Rectangle {
-                            width: 44; height: 46; radius: 14
-                            color: colors.secondaryContainer
-                            anchors.verticalCenter: parent.verticalCenter
-                            SvgIcon {
-                                anchors.centerIn: parent
-                                sourceName: "ic_add"
-                                tintColor: colors.onSecondaryContainer
-                                iconSize: 22
-                            }
-                            MouseArea {
-                                anchors.fill: parent
-                                cursorShape: Qt.PointingHandCursor
-                                onClicked: fontImportDlg.open()
-                            }
+                        Text {
+                            visible: chumpy.fontsModel.length > 2
+                            text: strings.custom_font_delete_hint || "ПКМ по шрифту — удалить"
+                            color: colors.onSurfaceVariant
+                            font.pixelSize: 11
                         }
                     }
                 }
@@ -467,9 +518,26 @@ Flickable {
 
                         Column {
                             anchors.verticalCenter: parent.verticalCenter
-                            width: parent.width - 170
-                            Text { text: strings.settings_flag_style || "Стиль флагов"; color: colors.onSurface; font.pixelSize: 15 }
-                            Text { text: ui.flagStyle; color: colors.onSurfaceVariant; font.pixelSize: 12 }
+                            width: Math.max(40, parent.width - 158)
+                            Text {
+                                width: parent.width
+                                text: strings.settings_flag_style || "Стиль флагов"
+                                color: colors.onSurface
+                                font.pixelSize: 15
+                                elide: Text.ElideRight
+                            }
+                            Text {
+                                width: parent.width
+                                readonly property var flagNames: ({
+                                    "SYSTEM": strings.settings_flag_system || "Системные",
+                                    "TWEMOJI": strings.settings_flag_twemoji || "Twemoji",
+                                    "GLOBE": strings.settings_flag_globe || "Глобус"
+                                })
+                                text: flagNames[ui.flagStyle] || ui.flagStyle
+                                color: colors.onSurfaceVariant
+                                font.pixelSize: 12
+                                elide: Text.ElideRight
+                            }
                         }
 
                         Row {
@@ -579,12 +647,21 @@ Flickable {
                 }
 
                 ToggleCardRow {
-                    isFirst: false; isLast: true
+                    isFirst: false; isLast: false
                     iconName: "ic_apps"
                     titleText: strings.settings_tray_icon || "Иконка в системном трее"
                     hintText: strings.settings_tray_icon_hint || ""
                     checked: ui.showTrayIcon === true
                     onToggled: function(v) { chumpy.updateUiSetting("showTrayIcon", v) }
+                }
+
+                ToggleCardRow {
+                    isFirst: false; isLast: true
+                    iconName: "ic_bottom_navigation"
+                    titleText: strings.settings_start_minimized || "Запускать свёрнутым"
+                    hintText: strings.settings_start_minimized_hint || ""
+                    checked: ui.startMinimized === true
+                    onToggled: function(v) { chumpy.updateUiSetting("startMinimized", v) }
                 }
             }
         }
@@ -763,13 +840,20 @@ Flickable {
                             color: colors.onSurface; font.pixelSize: 14
                             width: parent.width - 110
                         }
-                        TextField {
+                        M3TextField {
+                            id: socksPortField
                             anchors.verticalCenter: parent.verticalCenter
                             width: 96
-                            text: String(conn.localSocksPort || 10808)
-                            color: colors.onSurface
+                            colors: root.colors
                             enabled: !conn.randomLocalPort
+                            Component.onCompleted: text = String(conn.localSocksPort || 10808)
                             onEditingFinished: chumpy.updateConnSetting("localSocksPort", parseInt(text) || 10808)
+                            Connections {
+                                target: chumpy
+                                function onSettingsChanged() {
+                                    if (!socksPortField.activeFocus) socksPortField.text = String(conn.localSocksPort || 10808)
+                                }
+                            }
                         }
                     }
                 }
@@ -786,14 +870,22 @@ Flickable {
                             text: strings.connection_http_port || "HTTP порт"
                             color: colors.onSurface; font.pixelSize: 14
                             width: parent.width - 110
+                            elide: Text.ElideRight
                         }
-                        TextField {
+                        M3TextField {
+                            id: httpPortField
                             anchors.verticalCenter: parent.verticalCenter
                             width: 96
-                            text: String(conn.localHttpPort || 10809)
-                            color: colors.onSurface
+                            colors: root.colors
                             enabled: !conn.randomLocalPort
+                            Component.onCompleted: text = String(conn.localHttpPort || 10809)
                             onEditingFinished: chumpy.updateConnSetting("localHttpPort", parseInt(text) || 10809)
+                            Connections {
+                                target: chumpy
+                                function onSettingsChanged() {
+                                    if (!httpPortField.activeFocus) httpPortField.text = String(conn.localHttpPort || 10809)
+                                }
+                            }
                         }
                     }
                 }
@@ -810,14 +902,22 @@ Flickable {
                             anchors.verticalCenter: parent.verticalCenter
                             text: strings.connection_test_url || "Ping URL"
                             color: colors.onSurface; font.pixelSize: 14
-                            width: 140
+                            width: Math.min(140, parent.width * 0.36)
+                            elide: Text.ElideRight
                         }
-                        TextField {
+                        M3TextField {
+                            id: testUrlField
                             anchors.verticalCenter: parent.verticalCenter
-                            width: parent.width - 156
-                            text: conn.delayTestUrl || "https://www.gstatic.com/generate_204"
-                            color: colors.onSurface
+                            width: parent.width - Math.min(140, parent.width * 0.36) - 12
+                            colors: root.colors
+                            Component.onCompleted: text = conn.delayTestUrl || "https://www.gstatic.com/generate_204"
                             onEditingFinished: chumpy.updateConnSetting("delayTestUrl", text)
+                            Connections {
+                                target: chumpy
+                                function onSettingsChanged() {
+                                    if (!testUrlField.activeFocus) testUrlField.text = conn.delayTestUrl || "https://www.gstatic.com/generate_204"
+                                }
+                            }
                         }
                     }
                 }
@@ -920,7 +1020,9 @@ Flickable {
                         Row {
                             width: parent.width
                             spacing: 10
-                            Button {
+                            M3Button {
+                                colors: root.colors
+                                tonal: true
                                 text: strings.spoof_regen || "Пересоздать личность"
                                 onClicked: chumpy.regenerateSpoofIdentity()
                             }
@@ -941,16 +1043,24 @@ Flickable {
                                 spacing: 8
                                 Text {
                                     anchors.verticalCenter: parent.verticalCenter
-                                    width: 100
+                                    width: Math.min(100, parent.width * 0.34)
                                     text: modelData.label
                                     color: colors.onSurfaceVariant
                                     font.pixelSize: 12
+                                    elide: Text.ElideRight
                                 }
-                                TextField {
-                                    width: parent.width - 108
-                                    text: ui[modelData.key] || ""
-                                    color: colors.onSurface
+                                M3TextField {
+                                    id: spField
+                                    width: parent.width - Math.min(100, parent.width * 0.34) - 8
+                                    colors: root.colors
+                                    Component.onCompleted: text = ui[modelData.key] || ""
                                     onEditingFinished: chumpy.updateUiSetting(modelData.key, text)
+                                    Connections {
+                                        target: chumpy
+                                        function onSettingsChanged() {
+                                            if (!spField.activeFocus) spField.text = ui[modelData.key] || ""
+                                        }
+                                    }
                                 }
                             }
                         }

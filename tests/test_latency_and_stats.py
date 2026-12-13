@@ -85,3 +85,41 @@ def test_local_socks_probe_against_xray(tmp_path):
         proc.wait(timeout=2)
         srv.shutdown()
         srv.server_close()
+
+
+def test_stats_tracker_thread_safety():
+    tracker = StatsTracker()
+    tracker.reset_for_connect()
+    errors: list[Exception] = []
+    stop = threading.Event()
+
+    def writer():
+        i = 0
+        try:
+            while not stop.is_set():
+                i += 1
+                now = int(time.time() * 1000) + i * 16_000
+                tracker.ingest_cumulative(i * 100, i * 50, now_ms=now)
+                tracker.record_probe(i % 2 == 0, now_ms=now)
+        except Exception as exc:
+            errors.append(exc)
+
+    def reader():
+        try:
+            while not stop.is_set():
+                _ = tracker.traffic_samples()
+                _ = tracker.loss_buckets()
+                _ = tracker.recent_loss_percent()
+        except Exception as exc:
+            errors.append(exc)
+
+    t1 = threading.Thread(target=writer)
+    t2 = threading.Thread(target=reader)
+    t1.start()
+    t2.start()
+    time.sleep(0.25)
+    stop.set()
+    t1.join(timeout=2.0)
+    t2.join(timeout=2.0)
+    assert errors == []
+

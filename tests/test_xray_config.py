@@ -1,6 +1,7 @@
 """Tests for XrayConfigBuilder (TUN, PROXY, MIXED modes, balancers, custom routing)."""
 
 import json
+from pathlib import Path
 
 from chumpy_linux.core.models import (
     ConnectionSettings,
@@ -139,3 +140,46 @@ def test_balancer_and_hysteria2_outbound():
 
     test_cfg = json.loads(build_test_config(p1, socks_port=19001))
     assert test_cfg["inbounds"][0]["port"] == 19001
+
+
+def test_h2_http_transport_maps_to_xhttp_stream_one_and_passes_xray(tmp_path):
+    xray_bin = Path(__file__).resolve().parent.parent / "bin" / "xray"
+    assets_geo = Path(__file__).resolve().parent.parent / "assets" / "geo"
+    for net in ("http", "h2"):
+        p = Profile(
+            id=f"p-{net}",
+            type=ProfileType.VLESS,
+            remarks="H2Node",
+            server="198.51.100.20",
+            server_port=443,
+            password="11111111-1111-1111-1111-111111111111",
+            method="none",
+            network=net,
+            path="/h2path",
+            host="cdn.test",
+            security="tls",
+            sni="cdn.test",
+        ).with_link_key()
+        cfg = json.loads(build_full_config(p, ConnectionSettings(tunnel_mode=TunnelMode.PROXY), api_port=18080))
+        proxy_ob = cfg["outbounds"][0]
+        assert proxy_ob["streamSettings"]["network"] == "xhttp"
+        assert proxy_ob["streamSettings"]["xhttpSettings"]["mode"] == "stream-one"
+        assert proxy_ob["streamSettings"]["xhttpSettings"]["path"] == "/h2path"
+
+        direct_ob = next(o for o in cfg["outbounds"] if o["tag"] == "direct")
+        assert "domainStrategy" not in direct_ob.get("settings", {})
+        assert direct_ob["streamSettings"]["sockopt"]["domainStrategy"] == "UseIP"
+
+        if xray_bin.is_file():
+            import subprocess
+
+            cfg_file = tmp_path / f"{net}.json"
+            cfg_file.write_text(json.dumps(cfg), encoding="utf-8")
+            res = subprocess.run(
+                [str(xray_bin), "run", "-test", "-c", str(cfg_file)],
+                env={"XRAY_LOCATION_ASSET": str(assets_geo)},
+                capture_output=True,
+                text=True,
+            )
+            assert res.returncode == 0, res.stderr
+            assert "freedom.domainStrategy" not in (res.stdout + res.stderr)

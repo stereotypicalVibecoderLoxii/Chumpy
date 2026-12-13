@@ -151,3 +151,47 @@ def test_spoof_headers_and_web_url_validation():
     hdrs = build_spoof_headers(fp, "0.11.0-linux")
     assert hdrs["User-Agent"].startswith("Happ/")
     assert hdrs["x-hwid"] == "abcdef"
+
+
+def test_parse_xray_wireguard_preserves_tag_and_deeplink_variants(tmp_path):
+    from chumpy_linux.core.subscription_service import SubscriptionService, parse_chumpy_deeplink
+    from chumpy_linux.core.storage import ChumpyStorage
+
+    wg_doc = {
+        "outbounds": [
+            {
+                "tag": "WG-Finland",
+                "protocol": "wireguard",
+                "settings": {
+                    "secretKey": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+                    "address": ["10.0.0.2/32"],
+                    "mtu": 1420,
+                    "peers": [
+                        {
+                            "publicKey": "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB=",
+                            "endpoint": "198.51.100.9:51820",
+                        }
+                    ],
+                },
+            }
+        ]
+    }
+    wg_profs = parse_subscription_body(json.dumps(wg_doc))
+    assert len(wg_profs) == 1
+    assert wg_profs[0].remarks == "WG-Finland"
+
+    assert (
+        parse_chumpy_deeplink("CHUMPY://ADD/https%3A%2F%2Fsub.example.com%2Fcfg%3Fx%3D1")
+        == "https://sub.example.com/cfg?x=1"
+    )
+    assert parse_chumpy_deeplink("chumpy://add/vless://11111111-1111-1111-1111-111111111111@1.2.3.4:443#N") == (
+        "vless://11111111-1111-1111-1111-111111111111@1.2.3.4:443#N"
+    )
+
+    store = ChumpyStorage(tmp_path / "d", tmp_path / "c")
+    svc = SubscriptionService(store)
+    added = svc.import_text("vless://11111111-1111-1111-1111-111111111111@1.2.3.4:443#Manual1")
+    assert len(added) == 1
+    assert store.count_manual_profiles() == 1
+    store.close()
+

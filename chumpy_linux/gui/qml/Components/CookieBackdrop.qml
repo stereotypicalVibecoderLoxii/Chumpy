@@ -1,4 +1,5 @@
 import QtQuick
+import QtQuick.Window
 
 Canvas {
     id: root
@@ -9,6 +10,7 @@ Canvas {
 
     property real morphProgress: selected ? 1.0 : 0.0
     property real spinAngle: 0.0
+    readonly property bool hostVisible: root.Window.window ? root.Window.window.visible : true
 
     Behavior on morphProgress {
         NumberAnimation {
@@ -23,7 +25,7 @@ Canvas {
         to: 360.0
         duration: root.slowMotion ? 24000 : 12000
         loops: Animation.Infinite
-        running: root.visible && root.animated && (root.selected || root.morphProgress > 0.01)
+        running: root.visible && root.hostVisible && root.animated && (root.selected || root.morphProgress > 0.01)
     }
 
     onMorphProgressChanged: requestPaint()

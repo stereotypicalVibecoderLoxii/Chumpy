@@ -46,7 +46,10 @@ def _daemon_rpc(sock_path: Path, payload: dict, timeout: float = 10.0) -> dict:
             chunks.append(chunk)
             if b"\n" in chunk:
                 break
-        return json.loads(b"".join(chunks).decode("utf-8"))
+        raw = b"".join(chunks).decode("utf-8").strip()
+        if not raw:
+            raise RuntimeError("Empty daemon response")
+        return json.loads(raw)
 
 
 class TunnelController:
@@ -62,6 +65,7 @@ class TunnelController:
         self.bundled_assets_dir = bundled_assets_dir
         self._on_state_change = on_state_change or (lambda: None)
         self._lock = threading.RLock()
+        self._op_lock = threading.RLock()
 
         self.state = TunnelState.DOWN
         self.error: str | None = None
@@ -78,6 +82,8 @@ class TunnelController:
         self._pkexec_proc: subprocess.Popen | None = None
         self._stop_threads = threading.Event()
         self._monitor_thread: threading.Thread | None = None
+        self._worker_thread: threading.Thread | None = None
+        self._session_gen = 0
         self._user_requested_disconnect = False
         self._last_daily_flush = 0.0
         self._pending_daily_rx = 0
@@ -102,9 +108,28 @@ class TunnelController:
                 pass
         return self._local_runner.logs.text()
 
+    def _is_cancelled(self, gen: int) -> bool:
+        with self._lock:
+            return self._session_gen != gen
+
+    def _terminate_pkexec(self) -> None:
+        with self._lock:
+            proc = self._pkexec_proc
+        if proc is not None and proc.poll() is None:
+            try:
+                proc.terminate()
+            except Exception:
+                pass
+
+    def _join_monitor(self, timeout: float = 2.0) -> None:
+        with self._lock:
+            mt = self._monitor_thread
+        if mt is not None and mt.is_alive() and mt is not threading.current_thread():
+            mt.join(timeout=timeout)
+
     def connect(self, profile: Profile | None = None) -> None:
         with self._lock:
-            if self.state in (TunnelState.CONNECTING, TunnelState.DISCONNECTING):
+            if self.state == TunnelState.DISCONNECTING:
                 return
             conn = self.storage.load_connection_settings()
             target = profile or (
@@ -121,21 +146,27 @@ class TunnelController:
                 self._on_state_change()
                 return
 
+            self._session_gen += 1
+            gen = self._session_gen
+            self._stop_threads.set()
             self._user_requested_disconnect = False
             self.error = None
             self.state = TunnelState.CONNECTING
             self.active_mode = conn.tunnel_mode
             self.active_profile_id = target.id
+            self._terminate_pkexec()
             self._on_state_change()
 
-        threading.Thread(
-            target=self._connect_worker, args=(target, conn), daemon=True
-        ).start()
+            t = threading.Thread(
+                target=self._connect_worker, args=(target, conn, gen), daemon=True
+            )
+            self._worker_thread = t
+            t.start()
 
-    def _connect_worker(self, target: Profile, conn: ConnectionSettings) -> None:
+    def _connect_worker(self, target: Profile, conn: ConnectionSettings, gen: int) -> None:
         try:
-            # Ensure previous session is torn down cleanly first.
-            self._teardown_backend()
+            if self._is_cancelled(gen):
+                return
 
             members: list[Profile] = []
             if target.type == ProfileType.BALANCER:
@@ -170,62 +201,91 @@ class TunnelController:
                 source_overrides=conn.custom_routing.geodata_sources,
                 fetch_fn=lambda url, dst: download_file(url, dst),
             )
+            if self._is_cancelled(gen):
+                return
 
             xray_bin = resolve_xray_binary()
             needs_tun = conn.tunnel_mode in (TunnelMode.TUN, TunnelMode.MIXED)
 
-            if needs_tun:
-                sock = self._ensure_tun_daemon()
-                res = _daemon_rpc(
-                    sock,
-                    {
-                        "cmd": "start",
-                        "config_json": prepared_cfg,
-                        "assets_dir": str(self.storage.xray_assets_dir),
-                        "xray_bin": str(xray_bin),
-                        "api_port": api_port,
-                        "tun_name": conn.tun_name,
-                        "dns_servers": list(conn.dns_servers),
-                    },
-                    timeout=12.0,
-                )
-                if not res.get("ok"):
-                    raise RuntimeError(res.get("error") or "TUN daemon failed to start")
-                self._daemon_sock = sock
-            else:
-                self._daemon_sock = None
-                self._local_runner.start(
-                    config_json=prepared_cfg,
-                    assets_dir=str(self.storage.xray_assets_dir),
-                    xray_bin_path=str(xray_bin),
-                    api_port=api_port,
-                )
+            with self._op_lock:
+                self._stop_threads.set()
+                self._join_monitor()
+                if self._is_cancelled(gen):
+                    return
+                self._flush_daily_traffic(force=True)
+                self._teardown_backend()
+                if self._is_cancelled(gen):
+                    return
 
-            if conn.tunnel_mode == TunnelMode.PROXY or (
-                conn.tunnel_mode == TunnelMode.MIXED and conn.set_system_proxy
-            ):
-                apply_desktop_proxy(socks_port, http_port, self.storage.config_dir)
-            else:
-                clear_desktop_proxy(self.storage.config_dir)
+                if needs_tun:
+                    sock = self._ensure_tun_daemon(gen)
+                    if self._is_cancelled(gen):
+                        self._teardown_backend()
+                        return
+                    res = _daemon_rpc(
+                        sock,
+                        {
+                            "cmd": "start",
+                            "config_json": prepared_cfg,
+                            "assets_dir": str(self.storage.xray_assets_dir),
+                            "xray_bin": str(xray_bin),
+                            "api_port": api_port,
+                            "tun_name": conn.tun_name,
+                            "dns_servers": list(conn.dns_servers),
+                        },
+                        timeout=12.0,
+                    )
+                    if not res.get("ok"):
+                        raise RuntimeError(res.get("error") or "TUN daemon failed to start")
+                    with self._lock:
+                        self._daemon_sock = sock
+                else:
+                    with self._lock:
+                        self._daemon_sock = None
+                    self._local_runner.start(
+                        config_json=prepared_cfg,
+                        assets_dir=str(self.storage.xray_assets_dir),
+                        xray_bin_path=str(xray_bin),
+                        api_port=api_port,
+                    )
 
-            with self._lock:
-                self.active_api_port = api_port
-                self.active_socks_port = socks_port
-                self.active_http_port = http_port
-                self.live_ping_ms = None
-                self.stats.reset_for_connect()
-                self._last_daily_flush = time.monotonic()
-                self._pending_daily_rx = 0
-                self._pending_daily_tx = 0
-                self.state = TunnelState.UP
-                self.storage.update_profile_state(target.id, last_used_at=int(time.time() * 1000))
-                self._start_monitor()
-                self._on_state_change()
+                if self._is_cancelled(gen):
+                    self._teardown_backend()
+                    return
+
+                if conn.tunnel_mode == TunnelMode.PROXY or (
+                    conn.tunnel_mode == TunnelMode.MIXED and conn.set_system_proxy
+                ):
+                    apply_desktop_proxy(socks_port, http_port, self.storage.config_dir)
+                else:
+                    clear_desktop_proxy(self.storage.config_dir)
+
+                with self._lock:
+                    if self._is_cancelled(gen):
+                        self._teardown_backend()
+                        return
+                    self.active_api_port = api_port
+                    self.active_socks_port = socks_port
+                    self.active_http_port = http_port
+                    self.live_ping_ms = None
+                    self.stats.reset_for_connect()
+                    self._last_daily_flush = time.monotonic()
+                    self._pending_daily_rx = 0
+                    self._pending_daily_tx = 0
+                    self.state = TunnelState.UP
+                    self.storage.update_profile_state(target.id, last_used_at=int(time.time() * 1000))
+                    self._start_monitor(gen)
+                    self._on_state_change()
 
             send_notification("Chumpy", f"Connected ({conn.tunnel_mode.value}) · {target.display_label()}")
         except Exception as exc:
-            self._teardown_backend()
+            if self._is_cancelled(gen):
+                return
+            with self._op_lock:
+                self._teardown_backend()
             with self._lock:
+                if self._is_cancelled(gen):
+                    return
                 self.state = TunnelState.DOWN
                 self.error = str(exc) or exc.__class__.__name__
                 self.active_socks_port = 0
@@ -237,15 +297,30 @@ class TunnelController:
         with self._lock:
             if self.state == TunnelState.DOWN:
                 return
+            self._session_gen += 1
             self._user_requested_disconnect = True
+            self._stop_threads.set()
+            self._terminate_pkexec()
             self.state = TunnelState.DISCONNECTING
             self._on_state_change()
-        threading.Thread(target=self._disconnect_worker, daemon=True).start()
+            t = threading.Thread(target=self._disconnect_worker, daemon=True)
+            self._worker_thread = t
+            t.start()
 
-    def _disconnect_worker(self) -> None:
-        self._stop_threads.set()
-        self._flush_daily_traffic(force=True)
-        self._teardown_backend()
+    def shutdown(self, wait_timeout: float = 5.0) -> None:
+        """Synchronously stop active tunnel, threads, DNS, and desktop proxy on exit."""
+        with self._lock:
+            self._session_gen += 1
+            self._user_requested_disconnect = True
+            self._stop_threads.set()
+            self._terminate_pkexec()
+            cur_worker = self._worker_thread
+        if cur_worker is not None and cur_worker.is_alive() and cur_worker is not threading.current_thread():
+            cur_worker.join(timeout=wait_timeout)
+        self._join_monitor(timeout=min(wait_timeout, 2.0))
+        with self._op_lock:
+            self._flush_daily_traffic(force=True)
+            self._teardown_backend()
         with self._lock:
             self.stats.mark_disconnected()
             self.state = TunnelState.DOWN
@@ -253,40 +328,69 @@ class TunnelController:
             self.active_socks_port = 0
             self.active_http_port = 0
             self.active_api_port = 0
-            self._on_state_change()
+
+    def _disconnect_worker(self) -> None:
+        self._stop_threads.set()
+        self._join_monitor()
+        with self._op_lock:
+            self._flush_daily_traffic(force=True)
+            self._teardown_backend()
+            with self._lock:
+                if self.state == TunnelState.DISCONNECTING:
+                    self.stats.mark_disconnected()
+                    self.state = TunnelState.DOWN
+                    self.live_ping_ms = None
+                    self.active_socks_port = 0
+                    self.active_http_port = 0
+                    self.active_api_port = 0
+                    self._on_state_change()
 
     def _teardown_backend(self) -> None:
         clear_desktop_proxy(self.storage.config_dir)
         self._local_runner.stop()
-        if self._daemon_sock is not None:
-            try:
-                _daemon_rpc(self._daemon_sock, {"cmd": "stop"}, timeout=4.0)
-            except Exception:
-                pass
+        with self._lock:
+            sock = self._daemon_sock
             self._daemon_sock = None
-        if self._pkexec_proc is not None:
+            pk = self._pkexec_proc
+            self._pkexec_proc = None
+        if sock is not None:
             try:
-                self._pkexec_proc.wait(timeout=1.5)
+                _daemon_rpc(sock, {"cmd": "stop"}, timeout=4.0)
             except Exception:
                 pass
-            self._pkexec_proc = None
+        if pk is not None:
+            if pk.poll() is None:
+                try:
+                    pk.terminate()
+                except Exception:
+                    pass
+            try:
+                pk.wait(timeout=1.5)
+            except Exception:
+                try:
+                    pk.kill()
+                except Exception:
+                    pass
 
-    def _ensure_tun_daemon(self) -> Path:
+    def _ensure_tun_daemon(self, gen: int | None = None) -> Path:
+        cancel_fn = (lambda: self._is_cancelled(gen)) if gen is not None else (lambda: False)
         if os.geteuid() == 0:
             sock = user_daemon_socket()
+            sock.parent.mkdir(parents=True, exist_ok=True)
             if not self._ping_daemon(sock):
                 subprocess.Popen(
                     [sys.executable, "-m", "chumpy_linux.core.daemon", "--socket", str(sock), "--oneshot"],
                     stdout=subprocess.DEVNULL,
                     stderr=subprocess.DEVNULL,
                 )
-                self._wait_daemon(sock)
+                self._wait_daemon(sock, cancel_fn=cancel_fn)
             return sock
 
         if SYSTEM_DAEMON_SOCK.exists() and self._ping_daemon(SYSTEM_DAEMON_SOCK):
             return SYSTEM_DAEMON_SOCK
 
         sock = user_daemon_socket()
+        sock.parent.mkdir(parents=True, exist_ok=True)
         if self._ping_daemon(sock):
             return sock
 
@@ -295,7 +399,7 @@ class TunnelController:
             raise RuntimeError("pkexec not found and chumpyd service is not running")
 
         project_root = str(Path(__file__).resolve().parent.parent.parent)
-        self._pkexec_proc = subprocess.Popen(
+        proc = subprocess.Popen(
             [
                 pkexec,
                 sys.executable,
@@ -314,7 +418,9 @@ class TunnelController:
             stderr=subprocess.PIPE,
             text=True,
         )
-        self._wait_daemon(sock, proc=self._pkexec_proc, timeout=45.0)
+        with self._lock:
+            self._pkexec_proc = proc
+        self._wait_daemon(sock, proc=proc, timeout=45.0, cancel_fn=cancel_fn)
         return sock
 
     @staticmethod
@@ -329,10 +435,18 @@ class TunnelController:
 
     @classmethod
     def _wait_daemon(
-        cls, sock: Path, proc: subprocess.Popen | None = None, timeout: float = 10.0
+        cls,
+        sock: Path,
+        proc: subprocess.Popen | None = None,
+        timeout: float = 10.0,
+        cancel_fn: Callable[[], bool] | None = None,
     ) -> None:
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
+            if cancel_fn and cancel_fn():
+                if proc is not None and proc.poll() is None:
+                    proc.terminate()
+                raise RuntimeError("Connection cancelled")
             if cls._ping_daemon(sock):
                 return
             if proc is not None and proc.poll() is not None:
@@ -341,20 +455,23 @@ class TunnelController:
             time.sleep(0.15)
         raise RuntimeError("Timed out waiting for TUN daemon")
 
-    def _start_monitor(self) -> None:
+    def _start_monitor(self, gen: int) -> None:
         self._stop_threads.clear()
-        self._monitor_thread = threading.Thread(target=self._monitor_loop, daemon=True)
+        self._monitor_thread = threading.Thread(target=self._monitor_loop, args=(gen,), daemon=True)
         self._monitor_thread.start()
 
-    def _monitor_loop(self) -> None:
+    def _monitor_loop(self, gen: int) -> None:
         last_ping_at = 0.0
         # Wait 2.5s before first traffic/ping sample so handshakes settle.
         if self._stop_threads.wait(2.5):
             return
-        while not self._stop_threads.is_set() and self.state == TunnelState.UP:
+        while not self._stop_threads.is_set():
+            with self._lock:
+                if self._session_gen != gen or self.state != TunnelState.UP:
+                    return
             alive = self._backend_alive()
             if not alive:
-                self._handle_unexpected_drop()
+                self._handle_unexpected_drop(gen)
                 return
 
             totals = self._query_totals()
@@ -374,18 +491,22 @@ class TunnelController:
                 return
 
     def _backend_alive(self) -> bool:
-        if self._daemon_sock is not None:
+        with self._lock:
+            sock = self._daemon_sock
+        if sock is not None:
             try:
-                res = _daemon_rpc(self._daemon_sock, {"cmd": "status"}, timeout=1.5)
+                res = _daemon_rpc(sock, {"cmd": "status"}, timeout=1.5)
                 return bool(res.get("ok") and res.get("running"))
             except Exception:
                 return False
         return self._local_runner.is_running()
 
     def _query_totals(self) -> tuple[int, int] | None:
-        if self._daemon_sock is not None:
+        with self._lock:
+            sock = self._daemon_sock
+        if sock is not None:
             try:
-                res = _daemon_rpc(self._daemon_sock, {"cmd": "stats"}, timeout=2.0)
+                res = _daemon_rpc(sock, {"cmd": "stats"}, timeout=2.0)
                 if res.get("ok") and res.get("rx") is not None and res.get("tx") is not None:
                     return int(res["rx"]), int(res["tx"])
             except Exception:
@@ -404,27 +525,48 @@ class TunnelController:
             self._pending_daily_tx = 0
 
     def refresh_live_ping(self) -> None:
-        if self.state != TunnelState.UP or self.active_socks_port <= 0:
-            return
+        with self._lock:
+            if self.state != TunnelState.UP or self.active_socks_port <= 0:
+                return
+            port = self.active_socks_port
         conn = self.storage.load_connection_settings()
-        ms = probe_via_socks5(self.active_socks_port, conn.delay_test_url, timeout=4.5)
-        self.live_ping_ms = ms
+        ms = probe_via_socks5(port, conn.delay_test_url, timeout=4.5)
+        with self._lock:
+            if self.state != TunnelState.UP:
+                return
+            self.live_ping_ms = ms
         self.stats.record_probe(ms is not None)
         self._on_state_change()
 
-    def _handle_unexpected_drop(self) -> None:
-        self._flush_daily_traffic(force=True)
-        self._teardown_backend()
-        conn = self.storage.load_connection_settings()
+    def _handle_unexpected_drop(self, gen: int | None = None) -> None:
         with self._lock:
-            self.stats.mark_disconnected()
-            self.state = TunnelState.DOWN
-            self.live_ping_ms = None
-            self._on_state_change()
+            if gen is not None and self._session_gen != gen:
+                return
+            if self._user_requested_disconnect or self.state != TunnelState.UP:
+                return
+        with self._op_lock:
+            with self._lock:
+                if (gen is not None and self._session_gen != gen) or self._user_requested_disconnect:
+                    return
+            self._flush_daily_traffic(force=True)
+            self._teardown_backend()
+            conn = self.storage.load_connection_settings()
+            with self._lock:
+                if (gen is not None and self._session_gen != gen) or self._user_requested_disconnect:
+                    return
+                self.stats.mark_disconnected()
+                self.state = TunnelState.DOWN
+                self.live_ping_ms = None
+                self.active_socks_port = 0
+                self.active_http_port = 0
+                self.active_api_port = 0
+                self._on_state_change()
 
-        if conn.auto_reconnect and not self._user_requested_disconnect:
+        if conn.auto_reconnect:
             send_notification("Chumpy", "Tunnel dropped — reconnecting…")
-            time.sleep(1.0)
-            self.connect()
+            if self._stop_threads.wait(1.0):
+                return
+            if not self._is_cancelled(gen) if gen is not None else True:
+                self.connect()
         else:
             send_notification("Chumpy", "Tunnel disconnected unexpectedly", urgency="critical")

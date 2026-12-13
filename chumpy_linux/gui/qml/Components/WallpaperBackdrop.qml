@@ -24,7 +24,7 @@ Item {
 
     Image {
         id: wpImage
-        visible: root.active
+        visible: false
         anchors.centerIn: parent
         width: parent.width * Math.max(1.0, root.userScale)
         height: parent.height * Math.max(1.0, root.userScale)

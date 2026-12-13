@@ -27,6 +27,44 @@ Item {
         return Qt.rgba(c.r, c.g, c.b, Math.min(1.0, Math.max(0.3, alpha)))
     }
 
+    component FrostedGlass: Item {
+        id: fg
+        property Item targetItem: null
+        property real cornerRadius: 29
+        anchors.fill: parent
+        visible: root.frostedBlur && root.backdropSource !== null && root.backdropSource.visible && targetItem !== null
+
+        ShaderEffectSource {
+            id: bgSrc
+            sourceItem: root.backdropSource
+            sourceRect: {
+                if (!fg.visible || !fg.targetItem || !root.backdropSource) return Qt.rect(0, 0, 1, 1)
+                var pos = fg.targetItem.mapToItem(root.backdropSource, 0, 0)
+                return Qt.rect(pos.x, pos.y, fg.width, fg.height)
+            }
+            live: true
+            visible: false
+        }
+
+        Rectangle {
+            id: roundMask
+            anchors.fill: parent
+            radius: fg.cornerRadius
+            layer.enabled: true
+            visible: false
+        }
+
+        MultiEffect {
+            anchors.fill: parent
+            source: bgSrc
+            blurEnabled: true
+            blur: Math.min(1.0, 0.30 + root.blurIntensity * 0.55)
+            blurMax: 32
+            maskEnabled: true
+            maskSource: roundMask
+        }
+    }
+
     readonly property var mainTabs: [
         { icon: "ic_home", fillIcon: "ic_home_fill", label: strings.nav_home || "Главная" },
         { icon: "ic_servers", fillIcon: "ic_servers", label: strings.nav_servers || "Серверы" },
@@ -41,9 +79,12 @@ Item {
 
     // Classic full-width MD3 navigation bar.
     Rectangle {
+        id: classicRect
         visible: root.classicBar
         anchors.fill: parent
         color: root.pillTint(root.colors.surfaceContainer)
+
+        FrostedGlass { targetItem: classicRect; cornerRadius: 0 }
 
         Rectangle {
             anchors.top: parent.top
@@ -63,7 +104,7 @@ Item {
                     required property int index
                     required property var modelData
                     readonly property bool isSel: root.settingsOpen ? (index === root.selectedCategory) : (index === root.selectedTab)
-                    width: parent.width / (root.settingsOpen ? 4 : 4)
+                    width: parent.width / 4
                     height: parent.height
 
                     Column {
@@ -87,10 +128,13 @@ Item {
 
                         Text {
                             anchors.horizontalCenter: parent.horizontalCenter
+                            width: parent.parent.width - 8
                             text: modelData.label
                             color: isSel ? root.colors.onSurface : root.colors.onSurfaceVariant
                             font.pixelSize: 11
                             font.weight: isSel ? Font.DemiBold : Font.Normal
+                            horizontalAlignment: Text.AlignHCenter
+                            elide: Text.ElideRight
                         }
                     }
 
@@ -131,9 +175,12 @@ Item {
 
                     Text {
                         anchors.horizontalCenter: parent.horizontalCenter
+                        width: parent.parent.width - 8
                         text: root.settingsOpen ? (root.strings.nav_back || "Назад") : (root.strings.nav_settings || "Настройки")
                         color: root.colors.onSurfaceVariant
                         font.pixelSize: 11
+                        horizontalAlignment: Text.AlignHCenter
+                        elide: Text.ElideRight
                     }
                 }
 
@@ -153,15 +200,23 @@ Item {
         spacing: 10
 
         // Left pill: Tab switcher (collapses to round Back button in Settings).
-        Rectangle {
-            id: leftPill
-            height: 58
-            width: root.settingsOpen ? 58 : Math.min(340, Math.max(246, root.width - 88))
-            radius: 29
-            color: root.pillTint(root.colors.surfaceContainerHigh)
-            border.width: root.frostedBlur ? 1 : 0
-            border.color: Qt.rgba(1, 1, 1, 0.14)
-            clip: true
+            Rectangle {
+                id: leftPill
+                height: 58
+                width: root.settingsOpen ? 58 : Math.min(340, Math.max(246, root.width - 88))
+                radius: 29
+                color: "transparent"
+                clip: true
+
+                FrostedGlass { targetItem: leftPill; cornerRadius: 29 }
+
+                Rectangle {
+                    anchors.fill: parent
+                    radius: 29
+                    color: root.pillTint(root.colors.surfaceContainerHigh)
+                    border.width: root.frostedBlur ? 1 : 0
+                    border.color: Qt.rgba(1, 1, 1, 0.14)
+                }
 
             Behavior on width {
                 NumberAnimation {
@@ -232,10 +287,12 @@ Item {
                             Text {
                                 anchors.verticalCenter: parent.verticalCenter
                                 visible: leftPill.width >= 260
+                                width: Math.min(implicitWidth, Math.max(20, (leftPill.width - 10) / 3.0 - 30))
                                 text: modelData.label
                                 color: isSel ? root.colors.onSecondaryContainer : root.colors.onSurfaceVariant
                                 font.pixelSize: 12
                                 font.weight: isSel ? Font.DemiBold : Font.Medium
+                                elide: Text.ElideRight
                             }
                         }
 
@@ -255,10 +312,18 @@ Item {
             height: 58
             width: root.settingsOpen ? Math.min(340, Math.max(246, root.width - 88)) : 58
             radius: 29
-            color: root.pillTint(root.colors.surfaceContainerHigh)
-            border.width: root.frostedBlur ? 1 : 0
-            border.color: Qt.rgba(1, 1, 1, 0.14)
+            color: "transparent"
             clip: true
+
+            FrostedGlass { targetItem: rightPill; cornerRadius: 29 }
+
+            Rectangle {
+                anchors.fill: parent
+                radius: 29
+                color: root.pillTint(root.colors.surfaceContainerHigh)
+                border.width: root.frostedBlur ? 1 : 0
+                border.color: Qt.rgba(1, 1, 1, 0.14)
+            }
 
             Behavior on width {
                 NumberAnimation {
@@ -329,10 +394,12 @@ Item {
                             Text {
                                 anchors.verticalCenter: parent.verticalCenter
                                 visible: rightPill.width >= 260
+                                width: Math.min(implicitWidth, Math.max(20, (rightPill.width - 10) / 3.0 - 29))
                                 text: modelData.label
                                 color: isSel ? root.colors.onSecondaryContainer : root.colors.onSurfaceVariant
                                 font.pixelSize: 11
                                 font.weight: isSel ? Font.DemiBold : Font.Medium
+                                elide: Text.ElideRight
                             }
                         }
 

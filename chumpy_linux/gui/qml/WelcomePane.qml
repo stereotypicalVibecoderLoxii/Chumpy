@@ -1,12 +1,14 @@
 import QtQuick
 import QtQuick.Controls
 import QtQuick.Dialogs
+import QtQuick.Window
 import "Components"
 
 Item {
     id: root
     property var colors: chumpy.colors
     property var strings: chumpy.strings
+    readonly property bool hostVisible: root.Window.window ? root.Window.window.visible : true
 
     FileDialog {
         id: importFileDialog
@@ -47,6 +49,7 @@ Item {
 
                 SequentialAnimation on rotationAngle {
                     loops: Animation.Infinite
+                    running: root.visible && root.hostVisible
                     NumberAnimation { from: -12; to: 18; duration: 420; easing.type: Easing.InOutSine }
                     NumberAnimation { from: 18; to: -12; duration: 420; easing.type: Easing.InOutSine }
                 }
@@ -141,13 +144,14 @@ Item {
                     SvgIcon {
                         anchors.centerIn: parent
                         sourceName: inputField.text.trim() === "" ? "ic_content_paste" : "ic_arrow_forward"
-                        tintColor: colors.onPrimary
+                        tintColor: chumpy.isUpdating ? colors.onSurfaceVariant : colors.onPrimary
                         iconSize: 22
                     }
 
                     MouseArea {
                         anchors.fill: parent
-                        cursorShape: Qt.PointingHandCursor
+                        enabled: !chumpy.isUpdating
+                        cursorShape: enabled ? Qt.PointingHandCursor : Qt.ArrowCursor
                         onClicked: {
                             if (inputField.text.trim() === "") {
                                 var clip = chumpy.readClipboardText()

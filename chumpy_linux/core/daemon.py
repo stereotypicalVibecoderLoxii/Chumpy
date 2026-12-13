@@ -3,11 +3,14 @@
 from __future__ import annotations
 
 import argparse
+import ipaddress
 import json
 import os
+import re
 import shutil
 import signal
 import socket
+import struct
 import subprocess
 import sys
 import tempfile
@@ -17,11 +20,11 @@ from pathlib import Path
 
 from .xray_stats import LogRing, query_xray_outbound_totals
 
+_TUN_NAME_RE = re.compile(r"^[A-Za-z0-9_.-]{1,15}$")
 
-def resolve_xray_binary(explicit: str | None = None) -> Path:
+
+def _trusted_xray_candidates() -> list[Path]:
     candidates: list[Path] = []
-    if explicit:
-        candidates.append(Path(explicit))
     env_bin = os.environ.get("CHUMPY_XRAY_BIN")
     if env_bin:
         candidates.append(Path(env_bin))
@@ -31,9 +34,21 @@ def resolve_xray_binary(explicit: str | None = None) -> Path:
     if which:
         candidates.append(Path(which))
     candidates.extend([Path("/usr/bin/xray"), Path("/usr/local/bin/xray")])
-    for c in candidates:
-        if c.is_file() and os.access(c, os.X_OK):
-            return c
+    return candidates
+
+
+def resolve_xray_binary(explicit: str | None = None) -> Path:
+    trusted = [c for c in _trusted_xray_candidates() if c.is_file() and os.access(c, os.X_OK)]
+    if explicit:
+        exp_path = Path(explicit)
+        if not exp_path.is_file() or not os.access(exp_path, os.X_OK):
+            raise ValueError("Requested xray binary does not exist or is not executable")
+        exp_res = exp_path.resolve()
+        if exp_res not in {c.resolve() for c in trusted}:
+            raise ValueError("Untrusted xray binary path")
+        return exp_path
+    if trusted:
+        return trusted[0]
     raise FileNotFoundError("Xray-core binary not found")
 
 
@@ -48,6 +63,7 @@ class TunSessionRunner:
         self._api_port: int = 0
         self._tun_name: str | None = None
         self._dns_applied = False
+        self._session_seq = 0
         self.logs = LogRing()
         self.last_error: str | None = None
 
@@ -65,7 +81,16 @@ class TunSessionRunner:
         dns_servers: list[str] | None = None,
     ) -> None:
         self.stop()
+        if tun_name and not _TUN_NAME_RE.fullmatch(tun_name):
+            raise ValueError(f"Invalid TUN interface name: {tun_name}")
+        validated_dns: list[str] = []
+        for s in dns_servers or []:
+            ipaddress.ip_address(s)
+            validated_dns.append(s)
+
         with self._lock:
+            self._session_seq += 1
+            seq = self._session_seq
             self.logs.clear()
             self.last_error = None
             xray_bin = resolve_xray_binary(xray_bin_path)
@@ -100,6 +125,9 @@ class TunSessionRunner:
         # Wait briefly to verify Xray did not exit immediately on invalid config/permissions.
         deadline = time.monotonic() + 1.2
         while time.monotonic() < deadline:
+            with self._lock:
+                if self._session_seq != seq:
+                    return
             rc = proc.poll()
             if rc is not None:
                 err_tail = self.logs.text().splitlines()[-5:]
@@ -110,8 +138,11 @@ class TunSessionRunner:
                 break
             time.sleep(0.08)
 
-        if tun_name and dns_servers:
-            self._apply_dns(tun_name, dns_servers)
+        with self._lock:
+            if self._session_seq != seq:
+                return
+        if tun_name and validated_dns:
+            self._apply_dns(tun_name, validated_dns, seq=seq)
 
     def _drain_logs(self, proc: subprocess.Popen) -> None:
         if proc.stdout is None:
@@ -126,28 +157,35 @@ class TunSessionRunner:
     def _iface_exists(name: str) -> bool:
         return Path(f"/sys/class/net/{name}").exists()
 
-    def _apply_dns(self, tun_name: str, dns_servers: list[str]) -> None:
+    def _apply_dns(self, tun_name: str, dns_servers: list[str], seq: int | None = None) -> None:
         if not shutil.which("resolvectl"):
             return
         # Wait briefly for interface to appear if Xray takes a moment.
         for _ in range(15):
+            if seq is not None:
+                with self._lock:
+                    if self._session_seq != seq:
+                        return
             if self._iface_exists(tun_name):
                 break
             time.sleep(0.1)
         if not self._iface_exists(tun_name):
             return
         try:
-            subprocess.run(
-                ["resolvectl", "dns", tun_name, *dns_servers],
-                capture_output=True,
-                timeout=3.0,
-            )
-            subprocess.run(
-                ["resolvectl", "domain", tun_name, "~."],
-                capture_output=True,
-                timeout=3.0,
-            )
-            self._dns_applied = True
+            with self._lock:
+                if seq is not None and self._session_seq != seq:
+                    return
+                subprocess.run(
+                    ["resolvectl", "dns", tun_name, *dns_servers],
+                    capture_output=True,
+                    timeout=3.0,
+                )
+                subprocess.run(
+                    ["resolvectl", "domain", tun_name, "~."],
+                    capture_output=True,
+                    timeout=3.0,
+                )
+                self._dns_applied = True
         except Exception:
             pass
 
@@ -167,10 +205,13 @@ class TunSessionRunner:
         with self._lock:
             if not self.is_running() or self._xray_bin is None or self._api_port <= 0:
                 return None
-            return query_xray_outbound_totals(self._xray_bin, self._api_port)
+            xray_bin = self._xray_bin
+            api_port = self._api_port
+        return query_xray_outbound_totals(xray_bin, api_port)
 
     def stop(self) -> None:
         with self._lock:
+            self._session_seq += 1
             self._revert_dns()
             proc = self._proc
             self._proc = None
@@ -189,7 +230,8 @@ class TunSessionRunner:
 def serve_daemon(socket_path: Path, uid: int | None = None, oneshot: bool = False) -> int:
     runner = TunSessionRunner()
     socket_path.parent.mkdir(parents=True, exist_ok=True)
-    socket_path.unlink(missing_ok=True)
+    if socket_path.is_symlink() or socket_path.exists():
+        socket_path.unlink(missing_ok=True)
 
     srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     srv.bind(str(socket_path))
@@ -197,9 +239,13 @@ def serve_daemon(socket_path: Path, uid: int | None = None, oneshot: bool = Fals
         os.chown(socket_path, uid, -1)
         os.chmod(socket_path, 0o600)
     else:
-        os.chmod(socket_path, 0o660)
+        os.chmod(socket_path, 0o600 if os.geteuid() != 0 else 0o660)
     srv.listen(8)
     srv.settimeout(0.5)
+
+    allowed_uids = {0, os.geteuid()}
+    if uid is not None:
+        allowed_uids.add(uid)
 
     stop_event = threading.Event()
 
@@ -212,6 +258,12 @@ def serve_daemon(socket_path: Path, uid: int | None = None, oneshot: bool = Fals
 
     def _handle_client(conn: socket.socket) -> None:
         try:
+            conn.settimeout(5.0)
+            if hasattr(socket, "SO_PEERCRED"):
+                creds = conn.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize("3i"))
+                _, peer_uid, _ = struct.unpack("3i", creds)
+                if peer_uid not in allowed_uids:
+                    raise PermissionError("Unauthorized daemon client UID")
             data = b""
             while not data.endswith(b"\n"):
                 chunk = conn.recv(65536)

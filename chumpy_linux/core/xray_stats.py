@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import subprocess
+import threading
 import time
 from collections import deque
 from pathlib import Path
@@ -57,9 +58,10 @@ def query_xray_outbound_totals(xray_bin: Path, api_port: int) -> tuple[int, int]
 
 
 class StatsTracker:
-    """Tracks live session bytes, 15m traffic speed buckets, and 15m packet loss buckets."""
+    """Thread-safe tracker for live session bytes, 15m traffic speed, and 15m packet loss."""
 
     def __init__(self) -> None:
+        self._lock = threading.RLock()
         self._last_cum_rx = 0
         self._last_cum_tx = 0
         self._last_sample_ms = 0
@@ -73,56 +75,60 @@ class StatsTracker:
 
     def reset_for_connect(self, now_ms: int | None = None) -> None:
         now = now_ms if now_ms is not None else int(time.time() * 1000)
-        self._last_cum_rx = 0
-        self._last_cum_tx = 0
-        self._last_sample_ms = now
-        self.session_rx = 0
-        self.session_tx = 0
-        self._traffic_buckets.clear()
-        self._loss_buckets.clear()
-        self.frozen_at_ms = None
-        self.connected_at_ms = now
-        self.last_duration_ms = 0
+        with self._lock:
+            self._last_cum_rx = 0
+            self._last_cum_tx = 0
+            self._last_sample_ms = now
+            self.session_rx = 0
+            self.session_tx = 0
+            self._traffic_buckets.clear()
+            self._loss_buckets.clear()
+            self.frozen_at_ms = None
+            self.connected_at_ms = now
+            self.last_duration_ms = 0
 
     def mark_disconnected(self, now_ms: int | None = None) -> None:
         now = now_ms if now_ms is not None else int(time.time() * 1000)
-        self.frozen_at_ms = now
-        if self.connected_at_ms is not None:
-            self.last_duration_ms = max(0, now - self.connected_at_ms)
+        with self._lock:
+            self.frozen_at_ms = now
+            if self.connected_at_ms is not None:
+                self.last_duration_ms = max(0, now - self.connected_at_ms)
 
     def ingest_cumulative(self, cum_rx: int, cum_tx: int, now_ms: int | None = None) -> tuple[int, int]:
         now = now_ms if now_ms is not None else int(time.time() * 1000)
-        if cum_rx < self._last_cum_rx or cum_tx < self._last_cum_tx:
-            # Core restarted; rebase deltas safely.
-            rx_delta = max(0, cum_rx)
-            tx_delta = max(0, cum_tx)
-        else:
-            rx_delta = cum_rx - self._last_cum_rx
-            tx_delta = cum_tx - self._last_cum_tx
+        with self._lock:
+            if cum_rx < self._last_cum_rx or cum_tx < self._last_cum_tx:
+                # Core restarted; rebase deltas safely.
+                rx_delta = max(0, cum_rx)
+                tx_delta = max(0, cum_tx)
+            else:
+                rx_delta = cum_rx - self._last_cum_rx
+                tx_delta = cum_tx - self._last_cum_tx
 
-        self._last_cum_rx = cum_rx
-        self._last_cum_tx = cum_tx
-        self.session_rx += rx_delta
-        self.session_tx += tx_delta
+            self._last_cum_rx = cum_rx
+            self._last_cum_tx = cum_tx
+            self.session_rx += rx_delta
+            self.session_tx += tx_delta
 
-        elapsed_s = max(0.25, (now - self._last_sample_ms) / 1000.0) if self._last_sample_ms else 1.0
-        self._last_sample_ms = now
-        bucket_ts = (now // BUCKET_MS) * BUCKET_MS + BUCKET_MS // 2
-        entry = self._traffic_buckets.setdefault(bucket_ts, [0.0, 0.0, 0.0])
-        entry[0] += rx_delta / elapsed_s
-        entry[1] += tx_delta / elapsed_s
-        entry[2] += 1.0
-        self._prune(now)
-        return rx_delta, tx_delta
+            elapsed_s = max(0.25, (now - self._last_sample_ms) / 1000.0) if self._last_sample_ms else 1.0
+            self._last_sample_ms = now
+            bucket_ts = (now // BUCKET_MS) * BUCKET_MS + BUCKET_MS // 2
+            entry = self._traffic_buckets.setdefault(bucket_ts, [0.0, 0.0, 0.0])
+            entry[0] += rx_delta / elapsed_s
+            entry[1] += tx_delta / elapsed_s
+            entry[2] += 1.0
+            self._prune(now)
+            return rx_delta, tx_delta
 
     def record_probe(self, success: bool, now_ms: int | None = None) -> None:
         now = now_ms if now_ms is not None else int(time.time() * 1000)
-        bucket_ts = (now // BUCKET_MS) * BUCKET_MS + BUCKET_MS // 2
-        entry = self._loss_buckets.setdefault(bucket_ts, [0, 0])
-        entry[0] += 1
-        if not success:
-            entry[1] += 1
-        self._prune(now)
+        with self._lock:
+            bucket_ts = (now // BUCKET_MS) * BUCKET_MS + BUCKET_MS // 2
+            entry = self._loss_buckets.setdefault(bucket_ts, [0, 0])
+            entry[0] += 1
+            if not success:
+                entry[1] += 1
+            self._prune(now)
 
     def _prune(self, now_ms: int) -> None:
         cutoff = now_ms - WINDOW_MS
@@ -132,30 +138,33 @@ class StatsTracker:
             del self._loss_buckets[k]
 
     def traffic_samples(self) -> list[TrafficSample]:
-        return [
-            TrafficSample(
-                timestamp_ms=ts,
-                rx_bps=vals[0] / max(1.0, vals[2]),
-                tx_bps=vals[1] / max(1.0, vals[2]),
-            )
-            for ts, vals in sorted(self._traffic_buckets.items())
-        ]
+        with self._lock:
+            return [
+                TrafficSample(
+                    timestamp_ms=ts,
+                    rx_bps=vals[0] / max(1.0, vals[2]),
+                    tx_bps=vals[1] / max(1.0, vals[2]),
+                )
+                for ts, vals in sorted(self._traffic_buckets.items())
+            ]
 
     def loss_buckets(self) -> list[LossBucket]:
-        return [
-            LossBucket(timestamp_ms=ts, sent=vals[0], lost=vals[1])
-            for ts, vals in sorted(self._loss_buckets.items())
-        ]
+        with self._lock:
+            return [
+                LossBucket(timestamp_ms=ts, sent=vals[0], lost=vals[1])
+                for ts, vals in sorted(self._loss_buckets.items())
+            ]
 
     def recent_loss_percent(self, now_ms: int | None = None) -> float | None:
         now = now_ms if now_ms is not None else int(time.time() * 1000)
         cutoff = now - 2 * 60 * 1000
         sent = 0
         lost = 0
-        for ts, vals in self._loss_buckets.items():
-            if ts >= cutoff:
-                sent += vals[0]
-                lost += vals[1]
+        with self._lock:
+            for ts, vals in self._loss_buckets.items():
+                if ts >= cutoff:
+                    sent += vals[0]
+                    lost += vals[1]
         if sent < 2:
             return None
         pct = lost / sent * 100.0
@@ -163,18 +172,22 @@ class StatsTracker:
 
 
 class LogRing:
-    """Bounded circular buffer for Xray core log lines."""
+    """Thread-safe bounded circular buffer for Xray core log lines."""
 
     def __init__(self, max_lines: int = 1000) -> None:
+        self._lock = threading.RLock()
         self._lines: deque[str] = deque(maxlen=max_lines)
 
     def append(self, line: str) -> None:
         text = line.rstrip("\r\n")
         if text:
-            self._lines.append(text[:2048])
+            with self._lock:
+                self._lines.append(text[:2048])
 
     def text(self) -> str:
-        return "\n".join(self._lines)
+        with self._lock:
+            return "\n".join(self._lines)
 
     def clear(self) -> None:
-        self._lines.clear()
+        with self._lock:
+            self._lines.clear()

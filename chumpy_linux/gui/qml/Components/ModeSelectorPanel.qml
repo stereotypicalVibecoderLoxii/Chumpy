@@ -40,15 +40,20 @@ Rectangle {
             spacing: 8
 
             Text {
+                id: modeTitleLbl
                 text: strings.mode_panel_title || "Режим работы"
                 color: colors.onSurfaceVariant
                 font.pixelSize: 12
                 font.weight: Font.Medium
             }
 
-            Item { width: 1; height: 1 }
+            Item {
+                width: Math.max(4, parent.width - modeTitleLbl.implicitWidth - modeKeyLbl.implicitWidth - 16)
+                height: 1
+            }
 
             Text {
+                id: modeKeyLbl
                 text: modes[activeIndex].key
                 color: colors.primary
                 font.pixelSize: 12
@@ -99,21 +104,24 @@ Rectangle {
 
                         Row {
                             anchors.centerIn: parent
-                            spacing: 6
+                            width: Math.min(implicitWidth, track.pillWidth - 10)
+                            spacing: 5
 
                             SvgIcon {
                                 anchors.verticalCenter: parent.verticalCenter
                                 sourceName: modelData.icon
                                 tintColor: isSel ? root.colors.onPrimary : root.colors.onSurfaceVariant
-                                iconSize: 16
+                                iconSize: 15
                             }
 
                             Text {
                                 anchors.verticalCenter: parent.verticalCenter
+                                width: Math.min(implicitWidth, track.pillWidth - 32)
                                 text: modelData.label
                                 color: isSel ? root.colors.onPrimary : root.colors.onSurfaceVariant
-                                font.pixelSize: 13
+                                font.pixelSize: 12
                                 font.weight: isSel ? Font.DemiBold : Font.Medium
+                                elide: Text.ElideRight
                             }
                         }
 

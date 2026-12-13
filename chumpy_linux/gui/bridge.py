@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import gzip
+import hashlib
 import os
 import shutil
 import threading
@@ -82,12 +84,15 @@ class ChumpyBridge(QtCore.QObject):
     dataChanged = QtCore.Signal()
     settingsChanged = QtCore.Signal()
     toastRequested = QtCore.Signal(str, bool)
+    importSucceeded = QtCore.Signal()
     qrGenerated = QtCore.Signal(str, str)
     geodataCategoriesReady = QtCore.Signal(list, list, str)
     navigateTabRequested = QtCore.Signal(int)
     windowRaiseRequested = QtCore.Signal()
+    quitRequested = QtCore.Signal()
 
     _internalRefresh = QtCore.Signal()
+    _mainCallback = QtCore.Signal(object)
 
     def __init__(
         self,
@@ -102,19 +107,33 @@ class ChumpyBridge(QtCore.QObject):
         self.sub_service = SubscriptionService(storage)
 
         self._ui = storage.load_ui_settings()
+        if not self._ui.happ_user_id or not self._ui.happ_hwid:
+            self._ui = replace(
+                self._ui,
+                happ_user_id=self._ui.happ_user_id or random_user_id(),
+                happ_hwid=self._ui.happ_hwid or random_hwid(),
+            )
+            storage.save_ui_settings(self._ui)
         self._conn = storage.load_connection_settings()
         self._search_query = ""
         self._reveal_concealed = False
         self._is_updating = False
         self._is_pinging = False
+        self._logs_open = False
+        self._logs_fetching = False
+        self._cached_logs = ""
         self._busy_error = ""
         self._rainbow_hue = 0.0
+        self._auto_refresh_attempted: set[str] = set()
         self._wallpaper_path: Path | None = self._find_wallpaper_file()
         self._wallpaper_hues: list[float] = extract_wallpaper_hues(self._wallpaper_path)
         self._loaded_custom_fonts: dict[str, str] = {}
+        self._font_ids: list[int] = []
+        self._ensure_bundled_fonts()
         self._register_custom_fonts()
 
         self._internalRefresh.connect(self._on_internal_refresh, QtCore.Qt.ConnectionType.QueuedConnection)
+        self._mainCallback.connect(self._run_on_main, QtCore.Qt.ConnectionType.QueuedConnection)
         self.controller = TunnelController(
             storage=storage,
             bundled_assets_dir=self.bundled_geo_dir,
@@ -144,12 +163,25 @@ class ChumpyBridge(QtCore.QObject):
 
     # ------------------------------------------------------------------ Helpers
 
+    @QtCore.Slot(object)
+    def _run_on_main(self, fn) -> None:
+        if callable(fn):
+            fn()
+
+    def _post_to_main(self, fn) -> None:
+        if QtCore.QThread.currentThread() is self.thread():
+            fn()
+        else:
+            self._mainCallback.emit(fn)
+
     def _on_internal_refresh(self) -> None:
         self.stateChanged.emit()
         self.dataChanged.emit()
 
     def _on_tick(self) -> None:
         if self.controller.state == TunnelState.UP:
+            if self._logs_open:
+                self.refreshCoreLogs()
             self.stateChanged.emit()
 
     def _on_rainbow_tick(self) -> None:
@@ -165,15 +197,55 @@ class ChumpyBridge(QtCore.QObject):
                 return p
         return None
 
+    def _ensure_bundled_fonts(self) -> None:
+        installed = set(QtGui.QFontDatabase.families())
+        fonts_dir = self.assets_dir / "fonts"
+        for fname, fam in (("inter_variable.ttf", "Inter"), ("twemoji.ttf", "Twemoji")):
+            if fam not in installed:
+                fpath = fonts_dir / fname
+                if fpath.is_file():
+                    QtGui.QFontDatabase.addApplicationFont(str(fpath))
+
     def _register_custom_fonts(self) -> None:
+        for fid in self._font_ids:
+            QtGui.QFontDatabase.removeApplicationFont(fid)
+        self._font_ids.clear()
         self._loaded_custom_fonts.clear()
         for f in sorted(self.storage.fonts_dir.iterdir()):
             if f.suffix.lower() in (".ttf", ".otf") and f.is_file():
                 fid = QtGui.QFontDatabase.addApplicationFont(str(f))
                 if fid >= 0:
+                    self._font_ids.append(fid)
                     fams = QtGui.QFontDatabase.applicationFontFamilies(fid)
                     if fams:
                         self._loaded_custom_fonts[f.stem] = fams[0]
+
+    def pinnedServersForTray(self) -> list[dict]:
+        """Return pinned servers across active subscription independent of search filter."""
+        sel_sub = self._conn.selected_subscription_id
+        if not sel_sub:
+            return []
+        profs = sorted(
+            (p for p in self.storage.list_profiles(sel_sub) if p.pinned and not p.concealed),
+            key=lambda p: p.order,
+        )
+        out: list[dict] = []
+        for p in profs:
+            raw_label = p.display_label(self._ui.mask_addresses) or (
+                "•••" if self._ui.mask_addresses else p.server
+            )
+            flag, _stickers, clean = split_leading_flag_and_stickers(
+                raw_label, self._ui.emoji_stickers
+            )
+            out.append(
+                {
+                    "id": p.id,
+                    "flag": flag or "",
+                    "title": clean,
+                    "selected": p.id == self._conn.selected_profile_id,
+                }
+            )
+        return out
 
     def _system_dark(self) -> bool:
         try:
@@ -261,7 +333,47 @@ class ChumpyBridge(QtCore.QObject):
 
     @QtCore.Property(str, notify=stateChanged)
     def coreLogs(self) -> str:
-        return self.controller.logs_text()
+        if self.controller._daemon_sock is None:
+            return self.controller._local_runner.logs.text()
+        return self._cached_logs
+
+    @QtCore.Slot(bool)
+    def setLogsOpen(self, is_open: bool) -> None:
+        self._logs_open = bool(is_open)
+        if is_open:
+            self.refreshCoreLogs()
+
+    @QtCore.Slot()
+    def refreshCoreLogs(self) -> None:
+        if self.controller._daemon_sock is None:
+            txt = self.controller._local_runner.logs.text()
+            if txt != self._cached_logs:
+                self._cached_logs = txt
+                self.stateChanged.emit()
+            return
+        if self._logs_fetching:
+            return
+        self._logs_fetching = True
+
+        def _worker() -> None:
+            try:
+                txt = self.controller.logs_text()
+            except Exception:
+                txt = ""
+
+            def _apply() -> None:
+                self._logs_fetching = False
+                if txt != self._cached_logs:
+                    self._cached_logs = txt
+                    self.stateChanged.emit()
+
+            self._post_to_main(_apply)
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    @QtCore.Slot()
+    def requestQuit(self) -> None:
+        self.quitRequested.emit()
 
     @QtCore.Property(bool, notify=dataChanged)
     def hasAnyProfiles(self) -> bool:
@@ -583,9 +695,11 @@ class ChumpyBridge(QtCore.QObject):
         has_wp = self._wallpaper_path is not None
         if not has_wp:
             return self.colors
-        force_dark = True if self._ui.wallpaper_text_dark is False else False
-        if self._ui.wallpaper_dim_tone == DimTone.LIGHT:
-            force_dark = bool(self._ui.wallpaper_text_dark)
+        use_dark_scrim = (
+            self._ui.wallpaper_dim_tone == DimTone.DARK
+            or (self._ui.wallpaper_dim_tone == DimTone.AUTO and self.darkTheme)
+        )
+        force_dark = False if self._ui.wallpaper_text_dark else use_dark_scrim
         return build_color_scheme(
             self._ui,
             system_dark=self._system_dark(),
@@ -671,6 +785,7 @@ class ChumpyBridge(QtCore.QObject):
             "happHwid": u.happ_hwid,
             "happSendHwid": u.happ_send_hwid,
             "showTrayIcon": u.show_tray_icon,
+            "startMinimized": u.start_minimized,
         }
 
     @QtCore.Property("QVariantMap", notify=settingsChanged)
@@ -802,6 +917,7 @@ class ChumpyBridge(QtCore.QObject):
             return
         self._is_updating = True
         self._busy_error = ""
+        lang = self._lang()
         self.dataChanged.emit()
 
         def _worker() -> None:
@@ -814,30 +930,40 @@ class ChumpyBridge(QtCore.QObject):
                 if text.lower().startswith(("http://", "https://")) and "\n" not in text:
                     sub = self.sub_service.add_subscription(text, socks_port=socks)
                     profs = self.storage.list_profiles(sub.id)
-                    first_id = profs[0].id if profs else self._conn.selected_profile_id
-                    self._conn = replace(
-                        self._conn,
-                        selected_subscription_id=sub.id,
-                        selected_profile_id=first_id,
-                    )
-                    self.storage.save_connection_settings(self._conn)
+                    new_sub_id = sub.id
+                    new_prof_id = profs[0].id if profs else None
                 else:
                     added = self.sub_service.import_text(text)
                     if not added:
-                        raise ValueError("Новых конфигов не найдено" if self._lang() == "ru" else "No new configs found")
+                        raise ValueError("Новых конфигов не найдено" if lang == "ru" else "No new configs found")
+                    new_sub_id = STANDALONE_SUBSCRIPTION_ID
+                    new_prof_id = added[0].id
+
+                def _on_ok() -> None:
                     self._conn = replace(
                         self._conn,
-                        selected_subscription_id=STANDALONE_SUBSCRIPTION_ID,
-                        selected_profile_id=added[0].id,
+                        selected_subscription_id=new_sub_id,
+                        selected_profile_id=new_prof_id or self._conn.selected_profile_id,
                     )
                     self.storage.save_connection_settings(self._conn)
+                    self._is_updating = False
+                    self._ensure_valid_selection()
+                    self.importSucceeded.emit()
+                    self.dataChanged.emit()
+                    self.settingsChanged.emit()
+
+                self._post_to_main(_on_ok)
             except Exception as exc:
-                self._busy_error = str(exc)
-                self.toastRequested.emit(str(exc), True)
-            finally:
-                self._is_updating = False
-                self._ensure_valid_selection()
-                self._internalRefresh.emit()
+                err_msg = str(exc)
+
+                def _on_err() -> None:
+                    self._busy_error = err_msg
+                    self._is_updating = False
+                    self._ensure_valid_selection()
+                    self.toastRequested.emit(err_msg, True)
+                    self.dataChanged.emit()
+
+                self._post_to_main(_on_err)
 
         threading.Thread(target=_worker, daemon=True).start()
 
@@ -858,13 +984,25 @@ class ChumpyBridge(QtCore.QObject):
             )
             try:
                 self.sub_service.refresh_subscription(sub_id, socks_port=socks)
+
+                def _on_ok() -> None:
+                    self._is_updating = False
+                    self._ensure_valid_selection()
+                    self.dataChanged.emit()
+                    self.settingsChanged.emit()
+
+                self._post_to_main(_on_ok)
             except Exception as exc:
-                self._busy_error = str(exc)
-                self.toastRequested.emit(str(exc), True)
-            finally:
-                self._is_updating = False
-                self._ensure_valid_selection()
-                self._internalRefresh.emit()
+                err_msg = str(exc)
+
+                def _on_err() -> None:
+                    self._busy_error = err_msg
+                    self._is_updating = False
+                    self._ensure_valid_selection()
+                    self.toastRequested.emit(err_msg, True)
+                    self.dataChanged.emit()
+
+                self._post_to_main(_on_err)
 
         threading.Thread(target=_worker, daemon=True).start()
 
@@ -872,27 +1010,31 @@ class ChumpyBridge(QtCore.QObject):
         if self._is_updating:
             return
         now_ms = int(time.time() * 1000)
+        due_ids: list[str] = []
         for sub in self.storage.list_subscriptions():
-            if not sub.auto_update:
+            if not sub.auto_update or sub.id in self._auto_refresh_attempted:
                 continue
             hours = sub.update_interval_hours or 24
             if now_ms - sub.last_update_success >= hours * 3600 * 1000:
-                threading.Thread(
-                    target=self._refresh_quiet, args=(sub.id,), daemon=True
-                ).start()
-                break
+                due_ids.append(sub.id)
+                self._auto_refresh_attempted.add(sub.id)
+        if not due_ids:
+            self._auto_refresh_attempted.clear()
+            return
+        threading.Thread(target=self._refresh_quiet_batch, args=(due_ids,), daemon=True).start()
 
-    def _refresh_quiet(self, sub_id: str) -> None:
-        socks = (
-            self.controller.active_socks_port
-            if self.controller.state == TunnelState.UP
-            else None
-        )
-        try:
-            self.sub_service.refresh_subscription(sub_id, socks_port=socks)
-            self._internalRefresh.emit()
-        except Exception:
-            pass
+    def _refresh_quiet_batch(self, sub_ids: list[str]) -> None:
+        for sid in sub_ids:
+            socks = (
+                self.controller.active_socks_port
+                if self.controller.state == TunnelState.UP
+                else None
+            )
+            try:
+                self.sub_service.refresh_subscription(sid, socks_port=socks)
+                self._internalRefresh.emit()
+            except Exception:
+                pass
 
     @QtCore.Slot(str)
     def deleteSubscription(self, sub_id: str) -> None:
@@ -927,6 +1069,7 @@ class ChumpyBridge(QtCore.QObject):
         profs = [p for p in self.storage.list_profiles(sub_id) if not p.concealed]
         if not profs:
             return
+        delay_url = self._conn.delay_test_url
         self._is_pinging = True
         self.dataChanged.emit()
 
@@ -938,7 +1081,7 @@ class ChumpyBridge(QtCore.QObject):
                     xray_bin=xray,
                     runtime_assets=self.storage.xray_assets_dir,
                     bundled_assets=self.bundled_geo_dir,
-                    test_url=self._conn.delay_test_url,
+                    test_url=delay_url,
                     resolver=self.storage.resolve_balancer_members,
                 )
                 now_ms = int(time.time() * 1000)
@@ -946,11 +1089,18 @@ class ChumpyBridge(QtCore.QObject):
                     self.storage.update_profile_state(
                         pid, test_delay_millis=ms, last_test_at=now_ms
                     )
+                err_msg = ""
             except Exception as exc:
-                self.toastRequested.emit(str(exc), True)
-            finally:
+                err_msg = str(exc)
+
+            def _done() -> None:
                 self._is_pinging = False
-                self._internalRefresh.emit()
+                if err_msg:
+                    self.toastRequested.emit(err_msg, True)
+                self.dataChanged.emit()
+                self.stateChanged.emit()
+
+            self._post_to_main(_done)
 
         threading.Thread(target=_worker, daemon=True).start()
 
@@ -959,6 +1109,7 @@ class ChumpyBridge(QtCore.QObject):
         prof = self.storage.get_profile(profile_id)
         if prof is None:
             return
+        delay_url = self._conn.delay_test_url
 
         def _worker() -> None:
             try:
@@ -968,7 +1119,7 @@ class ChumpyBridge(QtCore.QObject):
                     xray_bin=xray,
                     runtime_assets=self.storage.xray_assets_dir,
                     bundled_assets=self.bundled_geo_dir,
-                    test_url=self._conn.delay_test_url,
+                    test_url=delay_url,
                     resolver=self.storage.resolve_balancer_members,
                 )
                 self.storage.update_profile_state(
@@ -977,7 +1128,8 @@ class ChumpyBridge(QtCore.QObject):
                     last_test_at=int(time.time() * 1000),
                 )
             except Exception as exc:
-                self.toastRequested.emit(str(exc), True)
+                err = str(exc)
+                self._post_to_main(lambda: self.toastRequested.emit(err, True))
             finally:
                 self._internalRefresh.emit()
 
@@ -1066,14 +1218,17 @@ class ChumpyBridge(QtCore.QObject):
     @QtCore.Slot(str)
     def scanQrFromFile(self, file_url: str) -> None:
         path = _local_path_from_url(file_url)
-        text = decode_qr_from_image(path)
-        if not text:
-            self.toastRequested.emit(
-                "QR-код не найден в файле" if self._lang() == "ru" else "No QR code found in image",
-                True,
-            )
-            return
-        self._import_scanned_qr(text)
+        lang = self._lang()
+
+        def _worker() -> None:
+            text = decode_qr_from_image(path)
+            if not text:
+                msg = "QR-код не найден в файле" if lang == "ru" else "No QR code found in image"
+                self._post_to_main(lambda: self.toastRequested.emit(msg, True))
+                return
+            self._import_scanned_qr(text)
+
+        threading.Thread(target=_worker, daemon=True).start()
 
     def _import_scanned_qr(self, text: str) -> None:
         QtCore.QMetaObject.invokeMethod(
@@ -1140,11 +1295,15 @@ class ChumpyBridge(QtCore.QObject):
             "happHwid": lambda v: replace(u, happ_hwid=str(v)),
             "happSendHwid": lambda v: replace(u, happ_send_hwid=bool(v)),
             "showTrayIcon": lambda v: replace(u, show_tray_icon=bool(v)),
+            "startMinimized": lambda v: replace(u, start_minimized=bool(v)),
         }
         fn = mapping.get(key)
         if fn is None:
             return
-        self._ui = fn(value)
+        try:
+            self._ui = fn(value)
+        except (ValueError, TypeError):
+            return
         self.storage.save_ui_settings(self._ui)
         if self._ui.accent == Accent.RAINBOW and not self._rainbow_timer.isActive():
             self._rainbow_timer.start()
@@ -1153,6 +1312,8 @@ class ChumpyBridge(QtCore.QObject):
         self.settingsChanged.emit()
         if key in ("maskAddresses", "emojiStickers", "flagStyle", "language"):
             self.dataChanged.emit()
+        if key == "language":
+            self.stateChanged.emit()
 
     @QtCore.Slot(str)
     def setCustomAccentHex(self, hex_str: str) -> None:
@@ -1178,32 +1339,35 @@ class ChumpyBridge(QtCore.QObject):
     @QtCore.Slot(str, "QVariant")
     def updateConnSetting(self, key: str, value) -> None:
         c = self._conn
-        if key == "routingMode":
-            self._conn = replace(
-                c,
-                routing_mode=RoutingMode(str(value)),
-                custom_routing=replace(c.custom_routing, enabled=False),
-            )
-        elif key == "bypassLan":
-            self._conn = replace(c, bypass_lan=bool(value))
-        elif key == "autoReconnect":
-            self._conn = replace(c, auto_reconnect=bool(value))
-        elif key == "randomLocalPort":
-            self._conn = replace(c, random_local_port=bool(value))
-        elif key == "localSocksPort":
-            p = int(value)
-            if 1024 <= p <= 65535:
-                self._conn = replace(c, local_socks_port=p)
-        elif key == "localHttpPort":
-            p = int(value)
-            if 1024 <= p <= 65535:
-                self._conn = replace(c, local_http_port=p)
-        elif key == "setSystemProxy":
-            self._conn = replace(c, set_system_proxy=bool(value))
-        elif key == "delayTestUrl":
-            u = str(value).strip()
-            if u:
-                self._conn = replace(c, delay_test_url=u)
+        try:
+            if key == "routingMode":
+                self._conn = replace(
+                    c,
+                    routing_mode=RoutingMode(str(value)),
+                    custom_routing=replace(c.custom_routing, enabled=False),
+                )
+            elif key == "bypassLan":
+                self._conn = replace(c, bypass_lan=bool(value))
+            elif key == "autoReconnect":
+                self._conn = replace(c, auto_reconnect=bool(value))
+            elif key == "randomLocalPort":
+                self._conn = replace(c, random_local_port=bool(value))
+            elif key == "localSocksPort":
+                p = int(value)
+                if 1024 <= p <= 65535:
+                    self._conn = replace(c, local_socks_port=p)
+            elif key == "localHttpPort":
+                p = int(value)
+                if 1024 <= p <= 65535:
+                    self._conn = replace(c, local_http_port=p)
+            elif key == "setSystemProxy":
+                self._conn = replace(c, set_system_proxy=bool(value))
+            elif key == "delayTestUrl":
+                u = str(value).strip()
+                if u:
+                    self._conn = replace(c, delay_test_url=u)
+        except (ValueError, TypeError):
+            return
         self.storage.save_connection_settings(self._conn)
         self.settingsChanged.emit()
 
@@ -1276,13 +1440,14 @@ class ChumpyBridge(QtCore.QObject):
         stages = tuple(
             CustomRouteStage(str(s)) for s in (payload.get("stageOrder") or ["BLOCKED", "DIRECT", "PROXY"])
         )
-        cr = CustomRouting(
+        cr = replace(
+            self._conn.custom_routing,
             enabled=bool(payload.get("enabled", False)),
             blocked=_lines(str(payload.get("blockedText", ""))),
             direct=_lines(str(payload.get("directText", ""))),
             proxy=_lines(str(payload.get("proxyText", ""))),
-            custom_geosite=bool(payload.get("customGeosite", False)),
-            custom_geoip=bool(payload.get("customGeoip", False)),
+            custom_geosite=bool(payload.get("customGeosite", self._conn.custom_routing.custom_geosite)),
+            custom_geoip=bool(payload.get("customGeoip", self._conn.custom_routing.custom_geoip)),
             geodata_revision=self._conn.custom_routing.geodata_revision + 1,
             geosite_url=str(payload.get("geositeUrl", "")).strip(),
             geoip_url=str(payload.get("geoipUrl", "")).strip(),
@@ -1296,6 +1461,35 @@ class ChumpyBridge(QtCore.QObject):
     def loadGeodataCategories(
         self, geosite_url: str, geoip_url: str, custom_geosite: bool, custom_geoip: bool
     ) -> None:
+        socks = (
+            self.controller.active_socks_port
+            if self.controller.state == TunnelState.UP
+            else None
+        )
+
+        def _fetch_catalog(url: str) -> Path:
+            h = hashlib.sha256(url.encode()).hexdigest()
+            cat = self.storage.xray_assets_dir / f"catalog-{h}.dat"
+            if cat.is_file() and cat.stat().st_size > 0:
+                try:
+                    read_categories(cat, MAX_SOURCE_BYTES)
+                    return cat
+                except Exception:
+                    cat.unlink(missing_ok=True)
+            tmp = self.storage.xray_assets_dir / f"catalog-{h}.part"
+            try:
+                download_file(url, tmp, socks_port=socks, max_bytes=MAX_SOURCE_BYTES)
+                if url.lower().endswith(".gz"):
+                    unpacked = self.storage.xray_assets_dir / f"catalog-{h}.unpacked"
+                    with gzip.open(tmp, "rb") as gz, unpacked.open("wb") as out:
+                        shutil.copyfileobj(gz, out)
+                    os.replace(unpacked, tmp)
+                read_categories(tmp, MAX_SOURCE_BYTES)
+                os.replace(tmp, cat)
+            finally:
+                tmp.unlink(missing_ok=True)
+            return cat
+
         def _worker() -> None:
             ensure_bundled_assets(self.bundled_geo_dir, self.storage.xray_assets_dir)
             err = ""
@@ -1308,13 +1502,7 @@ class ChumpyBridge(QtCore.QObject):
                     else self.storage.xray_assets_dir / "geosite.dat"
                 )
                 if geosite_url.strip() and not custom_geosite:
-                    import hashlib
-
-                    h = hashlib.sha256(geosite_url.strip().encode()).hexdigest()
-                    cat = self.storage.xray_assets_dir / f"catalog-{h}.dat"
-                    if not cat.is_file():
-                        download_file(geosite_url.strip(), cat, max_bytes=MAX_SOURCE_BYTES)
-                    site_file = cat
+                    site_file = _fetch_catalog(geosite_url.strip())
                 if site_file.is_file():
                     sites = read_categories(site_file, MAX_SOURCE_BYTES)
 
@@ -1324,13 +1512,7 @@ class ChumpyBridge(QtCore.QObject):
                     else self.storage.xray_assets_dir / "geoip.dat"
                 )
                 if geoip_url.strip() and not custom_geoip:
-                    import hashlib
-
-                    h = hashlib.sha256(geoip_url.strip().encode()).hexdigest()
-                    cat = self.storage.xray_assets_dir / f"catalog-{h}.dat"
-                    if not cat.is_file():
-                        download_file(geoip_url.strip(), cat, max_bytes=MAX_SOURCE_BYTES)
-                    ip_file = cat
+                    ip_file = _fetch_catalog(geoip_url.strip())
                 if ip_file.is_file():
                     ips = read_categories(ip_file, MAX_SOURCE_BYTES)
             except Exception as exc:
@@ -1339,8 +1521,8 @@ class ChumpyBridge(QtCore.QObject):
 
         threading.Thread(target=_worker, daemon=True).start()
 
-    @QtCore.Slot(str, str)
-    def importGeodataFile(self, kind: str, file_url: str) -> None:
+    @QtCore.Slot(str, str, result=bool)
+    def importGeodataFile(self, kind: str, file_url: str) -> bool:
         try:
             src = _local_path_from_url(file_url)
             cats = read_categories(src, MAX_SOURCE_BYTES)
@@ -1356,9 +1538,16 @@ class ChumpyBridge(QtCore.QObject):
             self._conn = replace(self._conn, custom_routing=cr)
             self.storage.save_connection_settings(self._conn)
             self.settingsChanged.emit()
-            self.toastRequested.emit(f"Импортировано категорий: {len(cats)}", False)
+            msg = (
+                f"Импортировано категорий: {len(cats)}"
+                if self._lang() == "ru"
+                else f"Imported categories: {len(cats)}"
+            )
+            self.toastRequested.emit(msg, False)
+            return True
         except Exception as exc:
             self.toastRequested.emit(str(exc), True)
+            return False
 
     # ------------------------------------------------------------------ IPC Command Handler (for chumpyctl)
 
@@ -1392,22 +1581,42 @@ class ChumpyBridge(QtCore.QObject):
                 "http_port": self.activeHttpPort,
             }
         if cmd == "servers":
-            return {"ok": True, "servers": self.serversModel}
+            rows = [
+                {
+                    **row,
+                    "name": row["title"],
+                    "ping_ms": row["pingMs"] if row["pingMs"] >= 0 else None,
+                }
+                for row in self.serversModel
+            ]
+            return {"ok": True, "servers": rows}
         if cmd == "connect":
+            if not self._conn.selected_profile_id or self.storage.get_profile(self._conn.selected_profile_id) is None:
+                return {"ok": False, "error": "No server selected"}
             self.connectTunnel()
             return {"ok": True}
         if cmd == "disconnect":
             self.disconnectTunnel()
             return {"ok": True}
         if cmd == "toggle":
+            if self.controller.state not in (TunnelState.UP, TunnelState.CONNECTING):
+                if not self._conn.selected_profile_id or self.storage.get_profile(self._conn.selected_profile_id) is None:
+                    return {"ok": False, "error": "No server selected"}
             self.toggleConnection()
             return {"ok": True}
         if cmd == "set_mode":
+            try:
+                TunnelMode(str(req.get("mode", "")).upper())
+            except ValueError:
+                return {"ok": False, "error": "Invalid tunnel mode"}
             self.setTunnelMode(str(req.get("mode", "TUN")))
             return {"ok": True}
         if cmd == "select_server":
             if req.get("profile_id"):
-                self.selectProfile(str(req["profile_id"]))
+                pid = str(req["profile_id"])
+                if self.storage.get_profile(pid) is None:
+                    return {"ok": False, "error": f"Unknown profile: {pid}"}
+                self.selectProfile(pid)
             elif req.get("step"):
                 self.stepServer(str(req["step"]))
             return {"ok": True}
@@ -1418,7 +1627,10 @@ class ChumpyBridge(QtCore.QObject):
             self.refreshActiveSubscription()
             return {"ok": True}
         if cmd == "add":
-            self.addSubscriptionOrImport(str(req.get("value", "")))
+            val = str(req.get("value", "")).strip()
+            if not val:
+                return {"ok": False, "error": "Empty import value"}
+            self.addSubscriptionOrImport(val)
             return {"ok": True}
         if cmd == "show":
             self.windowRaiseRequested.emit()

@@ -61,10 +61,12 @@ def apply_desktop_proxy(socks_port: int, http_port: int, config_dir: Path | None
 
     if shutil.which("kwriteconfig6"):
         kread = shutil.which("kreadconfig6")
+        prev_kde = None
         if kread:
-            backup["kde_proxy_type"] = _run_quiet(
+            prev_kde = _run_quiet(
                 [kread, "--file", "kioslaverc", "--group", "Proxy Settings", "--key", "ProxyType"]
             )
+        backup["kde_proxy_type"] = prev_kde if prev_kde is not None else "0"
         _run_quiet(
             ["kwriteconfig6", "--file", "kioslaverc", "--group", "Proxy Settings", "--key", "ProxyType", "1"]
         )
@@ -110,23 +112,24 @@ def apply_desktop_proxy(socks_port: int, http_port: int, config_dir: Path | None
 
 
 def clear_desktop_proxy(config_dir: Path | None = None) -> None:
-    """Restore previous GNOME/KDE proxy mode and remove proxy.env."""
+    """Restore previous GNOME/KDE proxy mode only if Chumpy applied one, and remove proxy.env."""
     cdir = config_dir or default_config_dir()
     _env_file(cdir).unlink(missing_ok=True)
     sf = _state_file(cdir)
+    if not sf.is_file():
+        return
     backup: dict = {}
-    if sf.is_file():
-        try:
-            backup = json.loads(sf.read_text(encoding="utf-8"))
-        except Exception:
-            backup = {}
-        sf.unlink(missing_ok=True)
+    try:
+        backup = json.loads(sf.read_text(encoding="utf-8"))
+    except Exception:
+        backup = {}
+    sf.unlink(missing_ok=True)
 
-    if shutil.which("gsettings"):
+    if "gnome_mode" in backup and shutil.which("gsettings"):
         prev = backup.get("gnome_mode") or "'none'"
         _run_quiet(["gsettings", "set", "org.gnome.system.proxy", "mode", prev])
 
-    if shutil.which("kwriteconfig6"):
+    if "kde_proxy_type" in backup and shutil.which("kwriteconfig6"):
         prev_kde = backup.get("kde_proxy_type") or "0"
         _run_quiet(
             [

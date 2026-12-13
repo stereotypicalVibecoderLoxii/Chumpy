@@ -1,4 +1,5 @@
 import QtQuick
+import QtQuick.Window
 
 Canvas {
     id: root
@@ -9,6 +10,7 @@ Canvas {
 
     property real fillProgress: (tunnelState === "UP" || tunnelState === "CONNECTING") ? 1.0 : 0.0
     property real phase: 0.0
+    readonly property bool hostVisible: root.Window.window ? root.Window.window.visible : true
 
     Behavior on fillProgress {
         NumberAnimation {
@@ -23,7 +25,7 @@ Canvas {
         to: 1.0
         duration: root.slowMotion ? 3200 : 1600
         loops: Animation.Infinite
-        running: root.visible && root.fillProgress > 0.002
+        running: root.visible && root.hostVisible && root.fillProgress > 0.002
     }
 
     onFillProgressChanged: requestPaint()

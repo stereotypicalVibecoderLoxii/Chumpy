@@ -180,7 +180,13 @@ def _outbound_settings(p: Profile) -> dict:
 
 
 def _stream_settings(p: Profile) -> dict | None:
-    network = "hysteria" if p.type == ProfileType.HYSTERIA2 else (p.network or "tcp")
+    raw_net = p.network or "tcp"
+    if p.type == ProfileType.HYSTERIA2 or raw_net == "hysteria":
+        network = "hysteria"
+    elif raw_net in ("http", "h2", "splithttp"):
+        network = "xhttp"
+    else:
+        network = raw_net
     stream: dict = {"network": network}
 
     if p.security == "tls":
@@ -271,8 +277,12 @@ def _transport_settings(p: Profile) -> tuple[str, dict] | None:
         if p.mode == "multi":
             grpc["multiMode"] = True
         return "grpcSettings", grpc
-    if net in ("xhttp", "splithttp"):
-        xh: dict = {"path": p.path, "mode": p.mode or "auto"}
+    if net in ("xhttp", "splithttp", "http", "h2"):
+        is_legacy_h2 = net in ("http", "h2")
+        xh: dict = {
+            "path": p.path or ("/" if is_legacy_h2 else ""),
+            "mode": "stream-one" if is_legacy_h2 else (p.mode or "auto"),
+        }
         if p.host:
             xh["host"] = p.host
         if p.xhttp_extra:
@@ -493,7 +503,8 @@ def build_full_config(
         {
             "tag": DIRECT_TAG,
             "protocol": "freedom",
-            "settings": {"domainStrategy": "UseIP"},
+            "settings": {},
+            "streamSettings": {"sockopt": {"domainStrategy": "UseIP"}},
         }
     )
     outbounds.append(

@@ -243,7 +243,10 @@ def _parse_vmess(link: str) -> Profile | None:
         sni=field("sni"),
         alpn=field("alpn"),
         fingerprint=field("fp"),
-        allow_insecure=field("insecure") == "1",
+        allow_insecure=any(
+            str(qr.get(k) or "").lower() in ("1", "true") or qr.get(k) in (1, True)
+            for k in ("insecure", "allowInsecure", "allow_insecure")
+        ),
     )
     if net in ("kcp", "mkcp"):
         profile = replace(profile, seed=field("path"))
@@ -291,6 +294,20 @@ def _parse_shadowsocks(link: str) -> Profile | None:
     return _parse_ss_sip002(link) or _parse_ss_legacy(link)
 
 
+def _apply_ss_plugin(profile: Profile, query: dict[str, str]) -> Profile:
+    plugin = query.get("plugin", "")
+    if "obfs=http" in plugin:
+        pairs = {}
+        for item in plugin.split(";"):
+            if "=" in item:
+                k, v = item.split("=", 1)
+                pairs[k] = v
+        return replace(
+            profile, network="tcp", header_type="http", host=pairs.get("obfs-host", "")
+        )
+    return profile
+
+
 def _parse_ss_sip002(link: str) -> Profile | None:
     uri = parse_uri(link)
     if uri is None or not uri.host or uri.port <= 0 or not uri.raw_user_info:
@@ -315,17 +332,7 @@ def _parse_ss_sip002(link: str) -> Profile | None:
         method=parts[0].lower(),
         password=parts[1],
     )
-    plugin = query_params(uri).get("plugin", "")
-    if "obfs=http" in plugin:
-        pairs = {}
-        for item in plugin.split(";"):
-            if "=" in item:
-                k, v = item.split("=", 1)
-                pairs[k] = v
-        profile = replace(
-            profile, network="tcp", header_type="http", host=pairs.get("obfs-host", "")
-        )
-    return profile
+    return _apply_ss_plugin(profile, query_params(uri))
 
 
 def _parse_ss_legacy(link: str) -> Profile | None:
@@ -334,6 +341,13 @@ def _parse_ss_legacy(link: str) -> Profile | None:
     if "#" in body:
         body, frag = body.split("#", 1)
         remarks = decode_uri_component(frag)
+    query: dict[str, str] = {}
+    if "?" in body:
+        body, raw_q = body.split("?", 1)
+        for pair in raw_q.split("&"):
+            if "=" in pair:
+                k, v = pair.split("=", 1)
+                query[k] = decode_uri_component(v)
     if "@" in body:
         user_part, host_part = body.split("@", 1)
         body = decode_base64_or_empty(user_part) + "@" + host_part
@@ -342,7 +356,7 @@ def _parse_ss_legacy(link: str) -> Profile | None:
     m = _LEGACY_SS_RE.match(body)
     if not m:
         return None
-    return Profile(
+    profile = Profile(
         type=ProfileType.SHADOWSOCKS,
         remarks=remarks,
         server=m.group(3).strip("[]"),
@@ -350,6 +364,7 @@ def _parse_ss_legacy(link: str) -> Profile | None:
         password=m.group(2),
         method=m.group(1).lower(),
     )
+    return _apply_ss_plugin(profile, query)
 
 
 def _parse_socks(link: str) -> Profile | None:

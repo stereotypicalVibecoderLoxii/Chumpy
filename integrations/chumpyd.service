@@ -5,7 +5,7 @@ Wants=network-online.target
 
 [Service]
 Type=simple
-ExecStart=/usr/bin/python3 -m chumpy_linux.core.daemon --socket /run/chumpy/chumpyd.sock
+ExecStart=/usr/bin/python3 -m chumpy_linux.core.daemon --socket /run/chumpy/chumpyd.sock --uid __CHUMPY_UID__
 Environment=PYTHONPATH=__CHUMPY_DIR__
 RuntimeDirectory=chumpy
 RuntimeDirectoryMode=0755
