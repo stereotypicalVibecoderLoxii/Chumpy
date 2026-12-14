@@ -25,45 +25,41 @@ SOCKS_TAG = "socks"
 HTTP_TAG = "http"
 TUN_TAG = "tun"
 API_TAG = "api"
+DNS_OUT_TAG = "dns-out"
+DNS_PROXY_IN_TAG = "dns-proxy-in"
+DNS_DIRECT_IN_TAG = "dns-direct-in"
+TUN_DNS_PEER_V4 = "172.19.0.2"
 BALANCER_TAG = "balancer"
 USER_LEVEL = 8
 OBSERVATORY_PROBE_INTERVAL = "1m"
 
 OBSERVING_STRATEGIES = frozenset({"leastping", "leastload"})
 
-# Public IPv4 blocks excluding 10/8, 172.16/12, 192.168/16, loopback, multicast, and broadcast.
-ROUTED_IP_BLOCKS: tuple[str, ...] = (
-    "0.0.0.0/5",
-    "8.0.0.0/7",
-    "11.0.0.0/8",
-    "12.0.0.0/6",
-    "16.0.0.0/4",
-    "32.0.0.0/3",
-    "64.0.0.0/2",
-    "128.0.0.0/3",
-    "160.0.0.0/5",
-    "168.0.0.0/6",
-    "172.0.0.0/12",
-    "172.32.0.0/11",
-    "172.64.0.0/10",
-    "172.128.0.0/9",
-    "173.0.0.0/8",
-    "174.0.0.0/7",
-    "176.0.0.0/4",
-    "192.0.0.0/9",
-    "192.128.0.0/11",
-    "192.160.0.0/13",
-    "192.169.0.0/16",
-    "192.170.0.0/15",
-    "192.172.0.0/14",
-    "192.176.0.0/12",
-    "192.192.0.0/10",
-    "193.0.0.0/8",
-    "194.0.0.0/7",
-    "196.0.0.0/6",
-    "200.0.0.0/5",
-    "208.0.0.0/4",
-)
+
+def _compute_routed_ip_blocks() -> tuple[str, ...]:
+    nets: list[ipaddress.IPv4Network] = [ipaddress.IPv4Network("0.0.0.0/0")]
+    excludes = (
+        ipaddress.IPv4Network("0.0.0.0/8"),
+        ipaddress.IPv4Network("10.0.0.0/8"),
+        ipaddress.IPv4Network("127.0.0.0/8"),
+        ipaddress.IPv4Network("169.254.0.0/16"),
+        ipaddress.IPv4Network("172.16.0.0/12"),
+        ipaddress.IPv4Network("192.168.0.0/16"),
+        ipaddress.IPv4Network("224.0.0.0/3"),
+    )
+    for ex in excludes:
+        nxt: list[ipaddress.IPv4Network] = []
+        for net in nets:
+            if net.overlaps(ex):
+                nxt.extend(net.address_exclude(ex))
+            else:
+                nxt.append(net)
+        nets = sorted(nxt)
+    return tuple(str(n) for n in nets)
+
+
+# Public IPv4 blocks excluding 0/8, 10/8, 127/8, 169.254/16, 172.16/12, 192.168/16, multicast/reserved.
+ROUTED_IP_BLOCKS: tuple[str, ...] = _compute_routed_ip_blocks()
 
 _IPV4_RE = re.compile(r"^(\d{1,3}\.){3}\d{1,3}(/\d{1,2})?$")
 _IPV6_RE = re.compile(r"^[0-9A-Fa-f:.]+(/\d{1,3})?$")
@@ -414,6 +410,66 @@ def _panel_rules(raw_rules: str, balanced: bool) -> list[dict]:
     return out
 
 
+def _is_valid_remote_dns(addr: str) -> bool:
+    """Return True if DNS address does not point to loopback, unspecified, link-local, or TUN peer."""
+    val = addr.strip().strip("[]")
+    if not val or val.lower() == "localhost":
+        return False
+    try:
+        ip_obj = ipaddress.ip_address(val)
+    except ValueError:
+        return True
+    if ip_obj.is_loopback or ip_obj.is_unspecified or ip_obj.is_link_local:
+        return False
+    if ip_obj.version == 4 and ip_obj in ipaddress.IPv4Network("172.18.0.0/15"):
+        return False
+    return True
+
+
+def _build_tun_dns_block(
+    profiles: list[Profile],
+    dns_servers: tuple[str, ...] | list[str],
+    dns_hosts: dict[str, list[str]] | None,
+    direct_dns_servers: list[str] | None,
+) -> dict:
+    proxy_domains: list[str] = []
+    seen_hosts: set[str] = set()
+    for prof in profiles:
+        host = (prof.server or "").strip().strip("[]")
+        if host and not _is_ip_entry(host) and host not in seen_hosts:
+            seen_hosts.add(host)
+            proxy_domains.append(f"full:{host}")
+
+    servers: list[dict | str] = []
+    if proxy_domains:
+        bootstrap = [s.strip() for s in (direct_dns_servers or []) if s and s.strip()]
+        if not bootstrap:
+            bootstrap = ["77.88.8.8", "1.1.1.1"]
+        for idx, addr in enumerate(bootstrap[:2]):
+            servers.append(
+                {
+                    "address": addr,
+                    "tag": DNS_DIRECT_IN_TAG,
+                    "domains": proxy_domains,
+                    "skipFallback": idx == len(bootstrap[:2]) - 1,
+                }
+            )
+
+    upstream = [s.strip() for s in dns_servers if s and _is_valid_remote_dns(s)]
+    if not upstream:
+        upstream = ["1.1.1.1", "8.8.8.8"]
+    for addr in upstream:
+        servers.append({"address": addr})
+
+    return {
+        "tag": DNS_PROXY_IN_TAG,
+        "queryStrategy": "UseIPv4",
+        "disableFallbackIfMatch": True,
+        "hosts": dict(dns_hosts or {}),
+        "servers": servers,
+    }
+
+
 def build_full_config(
     profile: Profile,
     settings: ConnectionSettings,
@@ -421,6 +477,8 @@ def build_full_config(
     api_port: int = 0,
     socks_port: int | None = None,
     http_port: int | None = None,
+    dns_hosts: dict[str, list[str]] | None = None,
+    direct_dns_servers: list[str] | None = None,
 ) -> str:
     """Build complete Xray JSON config for TUN, PROXY, or MIXED mode."""
     members = members or []
@@ -433,6 +491,7 @@ def build_full_config(
     strategy = profile.balancer_strategy or "random"
     effective_socks = socks_port if socks_port is not None else settings.local_socks_port
     effective_http = http_port if http_port is not None else settings.local_http_port
+    needs_tun = settings.tunnel_mode in (TunnelMode.TUN, TunnelMode.MIXED)
 
     inbounds: list[dict] = []
     if api_port > 0:
@@ -470,7 +529,7 @@ def build_full_config(
             }
         )
 
-    if settings.tunnel_mode in (TunnelMode.TUN, TunnelMode.MIXED):
+    if needs_tun:
         route_cidrs = (
             list(ROUTED_IP_BLOCKS) + ["2000::/3"]
             if settings.bypass_lan
@@ -514,6 +573,8 @@ def build_full_config(
             "settings": {"response": {"type": "http"}},
         }
     )
+    if needs_tun:
+        outbounds.append({"tag": DNS_OUT_TAG, "protocol": "dns"})
 
     routing = _build_routing(
         mode=settings.routing_mode,
@@ -523,6 +584,18 @@ def build_full_config(
         geodata_sources=profile.geodata_sources,
         custom=settings.custom_routing,
         has_api=api_port > 0,
+        needs_tun=needs_tun,
+    )
+
+    dns_block = (
+        _build_tun_dns_block(
+            balancer_members or [profile],
+            settings.dns_servers,
+            dns_hosts,
+            direct_dns_servers,
+        )
+        if needs_tun
+        else {"hosts": dict(dns_hosts or {}), "servers": ["localhost", *settings.dns_servers]}
     )
 
     cfg: dict = {
@@ -545,10 +618,7 @@ def build_full_config(
         "inbounds": inbounds,
         "outbounds": outbounds,
         "routing": routing,
-        "dns": {
-            "hosts": {},
-            "servers": ["localhost", *settings.dns_servers],
-        },
+        "dns": dns_block,
     }
     if api_port > 0:
         cfg["api"] = {"tag": API_TAG, "services": ["StatsService"]}
@@ -570,6 +640,7 @@ def _build_routing(
     geodata_sources: str,
     custom: CustomRouting,
     has_api: bool,
+    needs_tun: bool = False,
 ) -> dict:
     routing: dict = {"domainStrategy": "AsIs"}
     if balanced:
@@ -585,6 +656,15 @@ def _build_routing(
     rules: list[dict] = []
     if has_api:
         rules.append({"type": "field", "inboundTag": [API_TAG], "outboundTag": API_TAG})
+    if needs_tun:
+        rules.append({"type": "field", "inboundTag": [TUN_TAG], "port": "53", "outboundTag": DNS_OUT_TAG})
+        rules.append({"type": "field", "inboundTag": [DNS_DIRECT_IN_TAG], "outboundTag": DIRECT_TAG})
+        proxy_dns_rule: dict = {"type": "field", "inboundTag": [DNS_PROXY_IN_TAG]}
+        if balanced:
+            proxy_dns_rule["balancerTag"] = BALANCER_TAG
+        else:
+            proxy_dns_rule["outboundTag"] = PROXY_TAG
+        rules.append(proxy_dns_rule)
 
     if custom.enabled:
         for stage in custom.stage_order:

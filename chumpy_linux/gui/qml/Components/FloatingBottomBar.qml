@@ -6,6 +6,7 @@ Item {
     property int selectedTab: 0         // 0=Home, 1=Servers, 2=Stats
     property bool settingsOpen: false
     property int selectedCategory: 0    // 0=Interface, 1=Connection, 2=About
+    property bool showServersTab: true
     property bool classicBar: false
     property bool frostedBlur: true
     property real blurIntensity: 0.60
@@ -65,11 +66,21 @@ Item {
         }
     }
 
-    readonly property var mainTabs: [
-        { icon: "ic_home", fillIcon: "ic_home_fill", label: strings.nav_home || "Главная" },
-        { icon: "ic_servers", fillIcon: "ic_servers", label: strings.nav_servers || "Серверы" },
-        { icon: "ic_stats", fillIcon: "ic_stats", label: strings.nav_stats || "Статистика" }
+    readonly property var visibleMainTabs: showServersTab ? [
+        { tab: 0, icon: "ic_home", fillIcon: "ic_home_fill", label: strings.nav_home || "Главная" },
+        { tab: 1, icon: "ic_servers", fillIcon: "ic_servers", label: strings.nav_servers || "Серверы" },
+        { tab: 2, icon: "ic_stats", fillIcon: "ic_stats", label: strings.nav_stats || "Статистика" }
+    ] : [
+        { tab: 0, icon: "ic_home", fillIcon: "ic_home_fill", label: strings.nav_home || "Главная" },
+        { tab: 2, icon: "ic_stats", fillIcon: "ic_stats", label: strings.nav_stats || "Статистика" }
     ]
+
+    function isMainTabSelected(tabId) {
+        if (!showServersTab && tabId === 0) return root.selectedTab <= 1
+        return tabId === root.selectedTab
+    }
+
+    readonly property int classicSlotCount: root.settingsOpen ? 4 : (visibleMainTabs.length + 1)
 
     readonly property var settingsCats: [
         { icon: "ic_appearance", fillIcon: "ic_appearance_fill", label: strings.settings_interface || "Интерфейс" },
@@ -99,12 +110,12 @@ Item {
             anchors.rightMargin: 8
 
             Repeater {
-                model: root.settingsOpen ? root.settingsCats : root.mainTabs
+                model: root.settingsOpen ? root.settingsCats : root.visibleMainTabs
                 delegate: Item {
                     required property int index
                     required property var modelData
-                    readonly property bool isSel: root.settingsOpen ? (index === root.selectedCategory) : (index === root.selectedTab)
-                    width: parent.width / 4
+                    readonly property bool isSel: root.settingsOpen ? (index === root.selectedCategory) : root.isMainTabSelected(modelData.tab)
+                    width: parent.width / root.classicSlotCount
                     height: parent.height
 
                     Column {
@@ -143,15 +154,15 @@ Item {
                         cursorShape: Qt.PointingHandCursor
                         onClicked: {
                             if (root.settingsOpen) root.categorySelected(index)
-                            else root.tabSelected(index)
+                            else root.tabSelected(modelData.tab)
                         }
                     }
                 }
             }
 
-            // 4th slot: Settings or Back.
+            // Last slot: Settings or Back.
             Item {
-                width: parent.width / 4
+                width: parent.width / root.classicSlotCount
                 height: parent.height
 
                 Column {
@@ -248,7 +259,7 @@ Item {
                 }
             }
 
-            // 3 Main Tabs when !settingsOpen.
+            // Main Tabs when !settingsOpen.
             Row {
                 anchors.fill: parent
                 anchors.margins: 5
@@ -258,12 +269,13 @@ Item {
                 Behavior on opacity { NumberAnimation { duration: 150 } }
 
                 Repeater {
-                    model: root.mainTabs
+                    model: root.visibleMainTabs
                     delegate: Item {
                         required property int index
                         required property var modelData
-                        readonly property bool isSel: index === root.selectedTab
-                        width: (leftPill.width - 10) / 3.0
+                        readonly property int tabCount: Math.max(1, root.visibleMainTabs.length)
+                        readonly property bool isSel: root.isMainTabSelected(modelData.tab)
+                        width: (leftPill.width - 10) / tabCount
                         height: leftPill.height - 10
 
                         Rectangle {
@@ -287,7 +299,7 @@ Item {
                             Text {
                                 anchors.verticalCenter: parent.verticalCenter
                                 visible: leftPill.width >= 260
-                                width: Math.min(implicitWidth, Math.max(20, (leftPill.width - 10) / 3.0 - 30))
+                                width: Math.min(implicitWidth, Math.max(20, (leftPill.width - 10) / tabCount - 30))
                                 text: modelData.label
                                 color: isSel ? root.colors.onSecondaryContainer : root.colors.onSurfaceVariant
                                 font.pixelSize: 12
@@ -299,7 +311,7 @@ Item {
                         MouseArea {
                             anchors.fill: parent
                             cursorShape: Qt.PointingHandCursor
-                            onClicked: root.tabSelected(index)
+                            onClicked: root.tabSelected(modelData.tab)
                         }
                     }
                 }

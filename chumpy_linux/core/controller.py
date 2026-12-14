@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ipaddress
 import json
 import os
 import shutil
@@ -22,11 +23,61 @@ from .models import ConnectionSettings, Profile, ProfileType, TunnelMode, Tunnel
 from .storage import ChumpyStorage
 from .subscription_service import download_file
 from .wayland import runtime_socket_dir, send_notification
-from .xray_config import build_full_config
+from .xray_config import TUN_DNS_PEER_V4, build_full_config
 from .xray_stats import StatsTracker
 
 
 SYSTEM_DAEMON_SOCK = Path("/run/chumpy/chumpyd.sock")
+
+
+def _resolve_outbound_hosts(profiles: list[Profile]) -> dict[str, list[str]]:
+    """Pre-resolve proxy hostnames before TUN hijacks system DNS."""
+    hosts: dict[str, list[str]] = {}
+    for prof in profiles:
+        host = (prof.server or "").strip()
+        if not host or host in hosts:
+            continue
+        try:
+            ipaddress.ip_address(host.strip("[]"))
+            continue
+        except ValueError:
+            pass
+        try:
+            infos = socket.getaddrinfo(host, None, socket.AF_INET, socket.SOCK_STREAM)
+            ips = list(dict.fromkeys(info[4][0] for info in infos if info[4]))
+            if ips:
+                hosts[host] = ips
+        except OSError:
+            pass
+    return hosts
+
+
+def _discover_physical_dns() -> list[str]:
+    """Read upstream physical DNS IPs (excluding loopback and TUN peer subnets)."""
+    found: list[str] = []
+    for path in (Path("/run/systemd/resolve/resolv.conf"), Path("/etc/resolv.conf")):
+        try:
+            text = path.read_text(encoding="utf-8", errors="ignore")
+        except OSError:
+            continue
+        for line in text.splitlines():
+            parts = line.strip().split()
+            if len(parts) < 2 or parts[0] != "nameserver":
+                continue
+            cand = parts[1].split("%", 1)[0]
+            try:
+                ip_obj = ipaddress.ip_address(cand)
+            except ValueError:
+                continue
+            if ip_obj.version != 4 or ip_obj.is_loopback or ip_obj.is_link_local:
+                continue
+            if ip_obj in ipaddress.IPv4Network("172.18.0.0/15"):
+                continue
+            if cand not in found:
+                found.append(cand)
+        if found:
+            break
+    return found or ["77.88.8.8", "1.1.1.1"]
 
 
 def user_daemon_socket() -> Path:
@@ -181,31 +232,8 @@ class TunnelController:
                 socks_port = conn.local_socks_port
                 http_port = conn.local_http_port
 
-            raw_cfg = build_full_config(
-                target,
-                conn,
-                members=members,
-                api_port=api_port,
-                socks_port=socks_port,
-                http_port=http_port,
-            )
-
-            allow_fallback = conn.routing_mode.name == "GLOBAL" and bool(target.routing_rules.strip())
-            prepared_cfg = prepare_config_geodata(
-                raw_cfg,
-                runtime_dir=self.storage.xray_assets_dir,
-                bundled_dir=self.bundled_assets_dir,
-                sources=target.geodata_sources,
-                allow_standard_fallback=allow_fallback,
-                overrides=conn.custom_routing.geodata_overrides,
-                source_overrides=conn.custom_routing.geodata_sources,
-                fetch_fn=lambda url, dst: download_file(url, dst),
-            )
-            if self._is_cancelled(gen):
-                return
-
-            xray_bin = resolve_xray_binary()
             needs_tun = conn.tunnel_mode in (TunnelMode.TUN, TunnelMode.MIXED)
+            xray_bin = resolve_xray_binary()
 
             with self._op_lock:
                 self._stop_threads.set()
@@ -213,7 +241,36 @@ class TunnelController:
                 if self._is_cancelled(gen):
                     return
                 self._flush_daily_traffic(force=True)
+                # Tear down any previous TUN/DNS hijack before resolving next server's hostnames.
                 self._teardown_backend()
+                if self._is_cancelled(gen):
+                    return
+
+                dns_hosts = _resolve_outbound_hosts(members or [target]) if needs_tun else None
+                direct_dns = _discover_physical_dns() if needs_tun else None
+
+                raw_cfg = build_full_config(
+                    target,
+                    conn,
+                    members=members,
+                    api_port=api_port,
+                    socks_port=socks_port,
+                    http_port=http_port,
+                    dns_hosts=dns_hosts,
+                    direct_dns_servers=direct_dns,
+                )
+
+                allow_fallback = conn.routing_mode.name == "GLOBAL" and bool(target.routing_rules.strip())
+                prepared_cfg = prepare_config_geodata(
+                    raw_cfg,
+                    runtime_dir=self.storage.xray_assets_dir,
+                    bundled_dir=self.bundled_assets_dir,
+                    sources=target.geodata_sources,
+                    allow_standard_fallback=allow_fallback,
+                    overrides=conn.custom_routing.geodata_overrides,
+                    source_overrides=conn.custom_routing.geodata_sources,
+                    fetch_fn=lambda url, dst: download_file(url, dst),
+                )
                 if self._is_cancelled(gen):
                     return
 
@@ -231,7 +288,7 @@ class TunnelController:
                             "xray_bin": str(xray_bin),
                             "api_port": api_port,
                             "tun_name": conn.tun_name,
-                            "dns_servers": list(conn.dns_servers),
+                            "dns_servers": [TUN_DNS_PEER_V4],
                         },
                         timeout=12.0,
                     )

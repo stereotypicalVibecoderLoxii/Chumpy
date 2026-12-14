@@ -123,3 +123,115 @@ def test_stats_tracker_thread_safety():
     t2.join(timeout=2.0)
     assert errors == []
 
+
+def test_probe_via_socks5_tls_stall_does_not_hang():
+    """Cancelling an in-flight TLS handshake over SOCKS5 must abort promptly without hanging wait_closed."""
+    import asyncio
+
+    async def _run():
+        async def _fake_socks(reader: asyncio.StreamReader, writer: asyncio.StreamWriter):
+            try:
+                await reader.readexactly(3)
+                writer.write(b"\x05\x00")
+                await writer.drain()
+                hdr = await reader.readexactly(4)
+                if hdr[3] == 3:
+                    ln = (await reader.readexactly(1))[0]
+                    await reader.readexactly(ln + 2)
+                writer.write(b"\x05\x00\x00\x01\x00\x00\x00\x00\x00\x00")
+                await writer.drain()
+                await asyncio.sleep(10)
+            except Exception:
+                pass
+            finally:
+                writer.close()
+
+        srv = await asyncio.start_server(_fake_socks, "127.0.0.1", 0)
+        port = srv.sockets[0].getsockname()[1]
+        try:
+            t0 = time.monotonic()
+            from chumpy_linux.core.latency import probe_via_socks5_async
+
+            res = await probe_via_socks5_async(port, "https://example.com/generate_204", timeout=0.4)
+            elapsed = time.monotonic() - t0
+            assert res is None
+            assert elapsed < 1.2, f"probe stalled for {elapsed:.2f}s"
+        finally:
+            srv.close()
+
+    asyncio.run(_run())
+
+
+def test_measure_profiles_batch_isolates_invalid_profile(tmp_path):
+    """One invalid profile must not prevent batch ping from measuring valid profiles."""
+    xray_bin = Path(__file__).resolve().parent.parent / "bin" / "xray"
+    assets_geo = Path(__file__).resolve().parent.parent / "assets" / "geo"
+    if not xray_bin.is_file():
+        return
+
+    from chumpy_linux.core.latency import measure_profiles_batch
+    from chumpy_linux.core.models import Profile, ProfileType
+
+    class _Handler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            self.send_response(204)
+            self.end_headers()
+
+        def log_message(self, fmt, *args):
+            pass
+
+    srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+    srv_port = srv.server_address[1]
+    t = threading.Thread(target=srv.serve_forever, daemon=True)
+    t.start()
+
+    # Working direct relay outbound + valid local SOCKS5 test server via second xray outbound
+    socks_port = find_free_ports(1)[0]
+    upstream_cfg = tmp_path / "upstream.json"
+    upstream_cfg.write_text(
+        f'{{"inbounds":[{{"tag":"s","listen":"127.0.0.1","port":{socks_port},"protocol":"socks","settings":{{"auth":"noauth"}}}}],"outbounds":[{{"tag":"d","protocol":"freedom"}}]}}'
+    )
+    up_proc = subprocess.Popen([str(xray_bin), "run", "-c", str(upstream_cfg)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    try:
+        deadline = time.monotonic() + 2.0
+        while time.monotonic() < deadline:
+            try:
+                with socket.create_connection(("127.0.0.1", socks_port), timeout=0.1):
+                    break
+            except OSError:
+                time.sleep(0.05)
+
+        valid_prof = Profile(
+            id="good",
+            type=ProfileType.SOCKS,
+            remarks="Good",
+            server="127.0.0.1",
+            server_port=socks_port,
+        ).with_link_key()
+        bad_prof = Profile(
+            id="bad",
+            type=ProfileType.VLESS,
+            remarks="Bad",
+            server="198.51.100.1",
+            server_port=443,
+            password="",
+            security="none",
+        ).with_link_key()
+
+        results = measure_profiles_batch(
+            [bad_prof, valid_prof],
+            xray_bin=xray_bin,
+            runtime_assets=tmp_path / "assets",
+            bundled_assets=assets_geo,
+            test_url=f"http://127.0.0.1:{srv_port}/generate_204",
+            timeout=2.0,
+        )
+        assert results["bad"] is None
+        assert results["good"] is not None and results["good"] >= 1
+    finally:
+        up_proc.terminate()
+        up_proc.wait(timeout=2)
+        srv.shutdown()
+        srv.server_close()
+
+

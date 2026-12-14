@@ -185,6 +185,11 @@ class TunSessionRunner:
                     capture_output=True,
                     timeout=3.0,
                 )
+                subprocess.run(
+                    ["resolvectl", "dnsovertls", tun_name, "no"],
+                    capture_output=True,
+                    timeout=3.0,
+                )
                 self._dns_applied = True
         except Exception:
             pass

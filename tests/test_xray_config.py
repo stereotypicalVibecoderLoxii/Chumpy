@@ -183,3 +183,104 @@ def test_h2_http_transport_maps_to_xhttp_stream_one_and_passes_xray(tmp_path):
             )
             assert res.returncode == 0, res.stderr
             assert "freedom.domainStrategy" not in (res.stdout + res.stderr)
+
+
+def test_tun_config_prevents_dns_loop_and_excludes_loopback(tmp_path):
+    import ipaddress
+
+    xray_bin = Path(__file__).resolve().parent.parent / "bin" / "xray"
+    assets_geo = Path(__file__).resolve().parent.parent / "assets" / "geo"
+    p = Profile(
+        id="p-dom",
+        type=ProfileType.VLESS,
+        remarks="DomainServer",
+        server="edge.example.com",
+        server_port=443,
+        password="11111111-1111-1111-1111-111111111111",
+        method="none",
+        network="tcp",
+        security="tls",
+        sni="edge.example.com",
+    ).with_link_key()
+
+    cfg = json.loads(
+        build_full_config(
+            p,
+            ConnectionSettings(
+                tunnel_mode=TunnelMode.TUN,
+                routing_mode=RoutingMode.DISABLED,
+                bypass_lan=True,
+                dns_servers=("1.1.1.1", "8.8.8.8"),
+            ),
+            api_port=18080,
+            direct_dns_servers=["77.88.8.8"],
+        )
+    )
+
+    tun_in = next(ib for ib in cfg["inbounds"] if ib["protocol"] == "tun")
+    nets = [ipaddress.ip_network(c) for c in tun_in["settings"]["autoSystemRoutingTable"]]
+    assert not any(ipaddress.ip_address("127.0.0.53") in n for n in nets)
+    assert not any(ipaddress.ip_address("169.254.1.1") in n for n in nets)
+
+    # TUN DNS must not loop through "localhost" and must handle port 53 via dns outbound.
+    dns_servers = cfg["dns"]["servers"]
+    assert "localhost" not in dns_servers
+    assert any(ob.get("protocol") == "dns" and ob.get("tag") == "dns-out" for ob in cfg["outbounds"])
+    rules = cfg["routing"]["rules"]
+    assert any(
+        r.get("inboundTag") == ["tun"] and r.get("port") == "53" and r.get("outboundTag") == "dns-out"
+        for r in rules
+    )
+    assert any(
+        isinstance(s, dict) and "full:edge.example.com" in (s.get("domains") or []) and s.get("tag") == "dns-direct-in"
+        for s in dns_servers
+    )
+    assert any(r.get("inboundTag") == ["dns-direct-in"] and r.get("outboundTag") == "direct" for r in rules)
+    assert any(r.get("inboundTag") == ["dns-proxy-in"] and r.get("outboundTag") == "proxy" for r in rules)
+
+    if xray_bin.is_file():
+        import subprocess
+
+        cfg_file = tmp_path / "tun-dns.json"
+        cfg_file.write_text(json.dumps(cfg), encoding="utf-8")
+        res = subprocess.run(
+            [str(xray_bin), "run", "-test", "-c", str(cfg_file)],
+            env={"XRAY_LOCATION_ASSET": str(assets_geo)},
+            capture_output=True,
+            text=True,
+        )
+        assert res.returncode == 0, res.stderr
+
+
+def test_tun_filters_loopback_dns_and_bracketed_ipv6():
+    p = Profile(
+        id="p-v6",
+        type=ProfileType.VLESS,
+        remarks="IPv6Host",
+        server="[2001:db8::1]",
+        server_port=443,
+        password="11111111-1111-1111-1111-111111111111",
+        method="none",
+        network="tcp",
+        security="tls",
+    ).with_link_key()
+
+    cfg = json.loads(
+        build_full_config(
+            p,
+            ConnectionSettings(
+                tunnel_mode=TunnelMode.TUN,
+                routing_mode=RoutingMode.DISABLED,
+                dns_servers=("127.0.0.53", "172.19.0.2", "::1", "localhost"),
+            ),
+            api_port=18080,
+            direct_dns_servers=["77.88.8.8"],
+        )
+    )
+    addrs = [s["address"] if isinstance(s, dict) else s for s in cfg["dns"]["servers"]]
+    assert addrs == ["1.1.1.1", "8.8.8.8"]
+    assert not any(
+        isinstance(s, dict) and s.get("domains") for s in cfg["dns"]["servers"]
+    )
+
+

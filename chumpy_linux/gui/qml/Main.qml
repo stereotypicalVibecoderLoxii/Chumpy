@@ -198,6 +198,8 @@ ApplicationWindow {
 
                 FloatingBottomBar {
                     id: barWide
+                    objectName: "barWide"
+                    showServersTab: false
                     anchors.left: parent.left
                     anchors.right: parent.right
                     anchors.bottom: parent.bottom
@@ -301,6 +303,8 @@ ApplicationWindow {
 
         FloatingBottomBar {
             id: barSingle
+            objectName: "barSingle"
+            showServersTab: true
             anchors.left: parent.left
             anchors.right: parent.right
             anchors.bottom: parent.bottom

@@ -88,6 +88,13 @@ def test_qml_main_loads_cleanly_offscreen(monkeypatch, tmp_path):
         # Exercise responsive tiling widths, all tabs, and all settings categories cleanly.
         win.setWidth(960)
         app.processEvents()
+        bar_wide = win.findChild(QtCore.QObject, "barWide")
+        bar_single = win.findChild(QtCore.QObject, "barSingle")
+        assert bar_wide is not None and bar_single is not None
+        assert bar_wide.property("showServersTab") is False
+        assert len(bar_wide.property("visibleMainTabs").toVariant()) == 2
+        assert bar_single.property("showServersTab") is True
+        assert len(bar_single.property("visibleMainTabs").toVariant()) == 3
         for tab in (0, 1, 2):
             win.setProperty("selectedTab", tab)
             app.processEvents()
