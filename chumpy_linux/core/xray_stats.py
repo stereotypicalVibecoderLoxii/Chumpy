@@ -12,7 +12,7 @@ from pathlib import Path
 from .models import LossBucket, TrafficSample
 
 WINDOW_MS = 15 * 60 * 1000
-BUCKET_MS = 15 * 1000
+BUCKET_MS = 5 * 1000
 
 
 def query_xray_outbound_totals(xray_bin: Path, api_port: int) -> tuple[int, int] | None:
@@ -67,6 +67,8 @@ class StatsTracker:
         self._last_sample_ms = 0
         self.session_rx = 0
         self.session_tx = 0
+        self.last_rx_bps = 0.0
+        self.last_tx_bps = 0.0
         self._traffic_buckets: dict[int, list[float]] = {}
         self._loss_buckets: dict[int, list[int]] = {}
         self.frozen_at_ms: int | None = None
@@ -81,6 +83,8 @@ class StatsTracker:
             self._last_sample_ms = now
             self.session_rx = 0
             self.session_tx = 0
+            self.last_rx_bps = 0.0
+            self.last_tx_bps = 0.0
             self._traffic_buckets.clear()
             self._loss_buckets.clear()
             self.frozen_at_ms = None
@@ -91,6 +95,8 @@ class StatsTracker:
         now = now_ms if now_ms is not None else int(time.time() * 1000)
         with self._lock:
             self.frozen_at_ms = now
+            self.last_rx_bps = 0.0
+            self.last_tx_bps = 0.0
             if self.connected_at_ms is not None:
                 self.last_duration_ms = max(0, now - self.connected_at_ms)
 
@@ -112,10 +118,14 @@ class StatsTracker:
 
             elapsed_s = max(0.25, (now - self._last_sample_ms) / 1000.0) if self._last_sample_ms else 1.0
             self._last_sample_ms = now
+            rx_bps = rx_delta / elapsed_s
+            tx_bps = tx_delta / elapsed_s
+            self.last_rx_bps = rx_bps
+            self.last_tx_bps = tx_bps
             bucket_ts = (now // BUCKET_MS) * BUCKET_MS + BUCKET_MS // 2
             entry = self._traffic_buckets.setdefault(bucket_ts, [0.0, 0.0, 0.0])
-            entry[0] += rx_delta / elapsed_s
-            entry[1] += tx_delta / elapsed_s
+            entry[0] += rx_bps
+            entry[1] += tx_bps
             entry[2] += 1.0
             self._prune(now)
             return rx_delta, tx_delta

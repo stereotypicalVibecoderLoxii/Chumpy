@@ -24,12 +24,20 @@
 
 ## Быстрый старт
 
-Понадобятся Python `>= 3.11` (зависимости указаны в [`pyproject.toml`](pyproject.toml)) и бинарник **Xray-core** (`xray` в `PATH` или файл `bin/xray`, так как бинарники не включены в репозиторий).
+[`install.sh`](install.sh) проверяет, чего не хватает, и доставляет **только отсутствующие обязательные зависимости** (`pacman`, `apt`, `dnf`, `zypper` + при необходимости локальный `.venv --system-site-packages` для Python-модулей из [`pyproject.toml`](pyproject.toml), `qt6-wayland` под Wayland и `Xray-core` в `bin/xray`). Уже установленное не трогается и не переустанавливается.
 
 ```bash
-./install.sh          # добавит chumpy и chumpyctl в ~/.local/bin + .desktop и chumpy://
+./install.sh          # проверит зависимости, добавит chumpy и chumpyctl в ~/.local/bin + .desktop
 chumpy                # запуск GUI
 ```
+
+*(Если зависимости уже стоят и нужно просто обновить ярлыки: `./install.sh --skip-deps`.)*
+
+## Лицензия
+
+- **Формально:** [`MIT License`](LICENSE) (как и оригинальный [ChumpyXRAY/Chumpy](https://github.com/ChumpyXRAY/Chumpy), со стандартным жёстким отказом от любых гарантий и ответственности).
+- **По духу / по приколу — WTFPL v2:**
+  > *DO WHAT THE FUCK YOU WANT TO PUBLIC LICENSE — Everyone is permitted to copy and distribute verbatim or modified copies of this license document, and changing it is allowed as long as the name is changed. 0. You just DO WHAT THE FUCK YOU WANT TO.* (Но помни, что автор ни за что не отвечает — всё на твой страх и риск!)
 
 ### Горячие клавиши в приложении (Tiling WM)
 - `Ctrl+1..4` / `Alt+1..4` — Главная / Серверы / Статистика / Настройки

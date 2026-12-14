@@ -26,9 +26,14 @@ def test_stats_tracker_deltas_and_loss_warning():
     assert (rx_d2, tx_d2) == (200, 100)
     assert tracker.session_rx == 1224
 
-    tracker.record_probe(True, t0 + 15_000)
-    tracker.record_probe(False, t0 + 30_000)
-    loss = tracker.recent_loss_percent(t0 + 30_000)
+    tracker.record_probe(True, t0 + 5_000)
+    tracker.record_probe(False, t0 + 10_000)
+    assert len(tracker.loss_buckets()) == 2
+    assert tracker.last_rx_bps > 0
+    tracker.mark_disconnected(t0 + 11_000)
+    assert tracker.last_rx_bps == 0.0
+    assert tracker.last_tx_bps == 0.0
+    loss = tracker.recent_loss_percent(t0 + 10_000)
     assert loss is not None and loss >= 50.0
 
 

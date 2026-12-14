@@ -249,51 +249,108 @@ Flickable {
             }
         }
 
-        // Packet loss 15m card.
+        // Packet loss 15m chart (area + line matching traffic diagram).
         Rectangle {
             width: parent.width
             radius: 24
             color: rgbaWithOpacity(colors.surfaceContainer, root.surfaceOpacity)
-            implicitHeight: 150
+            implicitHeight: 210
 
             Column {
                 anchors.fill: parent
                 anchors.margins: 16
                 spacing: 8
 
-                Text {
-                    text: strings.stats_loss || "Потери пакетов"
-                    color: colors.onSurface
-                    font.pixelSize: 16
-                    font.weight: Font.Medium
+                Row {
+                    width: parent.width
+                    Text {
+                        text: strings.stats_loss || "Потери пакетов"
+                        color: colors.onSurface
+                        font.pixelSize: 16
+                        font.weight: Font.Medium
+                        width: parent.width - lossPeakTxt.width
+                    }
+                    Text {
+                        id: lossPeakTxt
+                        text: (strings.stats_window || "15 мин") + " · " + (stats.peakLossText || "0%")
+                        color: colors.onSurfaceVariant
+                        font.pixelSize: 12
+                    }
+                }
+
+                Flow {
+                    width: parent.width
+                    spacing: 16
+                    Text {
+                        text: (strings.stats_loss_now || "Сейчас") + ": " + (stats.curLossText || "0%")
+                        color: (stats.curLoss || 0) > 0 ? colors.error : colors.primary
+                        font.pixelSize: 12
+                        font.weight: Font.Medium
+                    }
+                    Text {
+                        text: (strings.stats_loss_probes || "Проверок") + ": " + (stats.lossProbes || 0) + ((stats.lossLost || 0) > 0 ? " (" + stats.lossLost + " ✕)" : "")
+                        color: colors.onSurfaceVariant
+                        font.pixelSize: 12
+                    }
                 }
 
                 Canvas {
                     id: lossCanvas
                     width: parent.width
-                    height: 84
+                    height: 116
                     onWidthChanged: requestPaint()
                     onPaint: {
                         var ctx = getContext("2d")
                         ctx.clearRect(0, 0, width, height)
                         var buckets = root.stats.losses || []
-                        if (!buckets.length) {
+                        if (buckets.length < 2) {
                             ctx.fillStyle = colors.onSurfaceVariant.toString()
                             ctx.font = "12px " + (chumpy.activeFontFamily || "Inter")
                             ctx.textAlign = "center"
-                            ctx.fillText("0% · " + (strings.stats_waiting || "OK"), width / 2, height / 2)
+                            var statusTxt = buckets.length === 1
+                                ? ((stats.curLossText || "0%") + " · " + (strings.stats_waiting || "Ждём данных…"))
+                                : (strings.stats_waiting || "Ждём данных…")
+                            ctx.fillText(statusTxt, width / 2, height / 2)
                             return
                         }
-                        var step = width / Math.max(1, buckets.length)
-                        var bw = Math.max(4, Math.min(18, step * 0.6))
+
+                        var maxPct = 20.0
+                        var hasLoss = false
                         for (var i = 0; i < buckets.length; i++) {
-                            var pct = Math.min(100, buckets[i].pct)
-                            var h = Math.max(4, (pct / 100.0) * (height - 10))
-                            ctx.fillStyle = (pct > 0 ? colors.error : colors.secondaryContainer).toString()
-                            ctx.beginPath()
-                            ctx.roundedRect(i * step + (step - bw) / 2, height - h, bw, h, 4, 4)
-                            ctx.fill()
+                            var pct = Math.min(100, Math.max(0, buckets[i].pct || 0))
+                            if (pct > 0) hasLoss = true
+                            if (pct > maxPct) maxPct = pct
                         }
+
+                        var baseClr = Qt.color(hasLoss ? colors.error : colors.primary)
+                        var strokeHex = (hasLoss ? colors.error : colors.primary).toString()
+
+                        // Fill area under loss curve.
+                        ctx.fillStyle = Qt.rgba(baseClr.r, baseClr.g, baseClr.b, hasLoss ? 0.22 : 0.12).toString()
+                        ctx.beginPath()
+                        ctx.moveTo(0, height)
+                        for (var j = 0; j < buckets.length; j++) {
+                            var p1 = Math.min(100, Math.max(0, buckets[j].pct || 0))
+                            var x1 = (j / (buckets.length - 1)) * width
+                            var y1 = height - 6 - (p1 / maxPct) * (height - 14)
+                            ctx.lineTo(x1, y1)
+                        }
+                        ctx.lineTo(width, height)
+                        ctx.closePath()
+                        ctx.fill()
+
+                        // Stroke loss line.
+                        ctx.strokeStyle = strokeHex
+                        ctx.lineWidth = 2.5
+                        ctx.beginPath()
+                        for (var k = 0; k < buckets.length; k++) {
+                            var p2 = Math.min(100, Math.max(0, buckets[k].pct || 0))
+                            var x2 = (k / (buckets.length - 1)) * width
+                            var y2 = height - 6 - (p2 / maxPct) * (height - 14)
+                            if (k === 0) ctx.moveTo(x2, y2)
+                            else ctx.lineTo(x2, y2)
+                        }
+                        ctx.stroke()
                     }
                 }
             }

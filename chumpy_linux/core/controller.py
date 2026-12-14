@@ -518,11 +518,11 @@ class TunnelController:
         self._monitor_thread.start()
 
     def _monitor_loop(self, gen: int) -> None:
-        last_ping_at = 0.0
-        # Wait 2.5s before first traffic/ping sample so handshakes settle.
-        if self._stop_threads.wait(2.5):
+        # Wait 1.0s before first traffic/ping sample so handshakes settle quickly.
+        if self._stop_threads.wait(1.0):
             return
         while not self._stop_threads.is_set():
+            iter_started = time.monotonic()
             with self._lock:
                 if self._session_gen != gen or self.state != TunnelState.UP:
                     return
@@ -538,13 +538,11 @@ class TunnelController:
                 self._pending_daily_tx += tx_d
                 self._flush_daily_traffic(force=False)
 
-            now = time.monotonic()
-            if now - last_ping_at >= 15.0:
-                last_ping_at = now
-                self.refresh_live_ping()
-
+            self.refresh_live_ping(notify=False)
             self._on_state_change()
-            if self._stop_threads.wait(1.0):
+
+            remaining = max(0.2, 5.0 - (time.monotonic() - iter_started))
+            if self._stop_threads.wait(remaining):
                 return
 
     def _backend_alive(self) -> bool:
@@ -581,7 +579,7 @@ class TunnelController:
             self._pending_daily_rx = 0
             self._pending_daily_tx = 0
 
-    def refresh_live_ping(self) -> None:
+    def refresh_live_ping(self, *, notify: bool = True) -> None:
         with self._lock:
             if self.state != TunnelState.UP or self.active_socks_port <= 0:
                 return
@@ -593,7 +591,8 @@ class TunnelController:
                 return
             self.live_ping_ms = ms
         self.stats.record_probe(ms is not None)
-        self._on_state_change()
+        if notify:
+            self._on_state_change()
 
     def _handle_unexpected_drop(self, gen: int | None = None) -> None:
         with self._lock:

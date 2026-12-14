@@ -1,6 +1,7 @@
 """Tests for Material 3 theme engine, flag/sticker splitter, and full QML UI loading."""
 
 import os
+import time
 from pathlib import Path
 
 from PIL import Image
@@ -85,6 +86,20 @@ def test_qml_main_loads_cleanly_offscreen(monkeypatch, tmp_path):
         assert bridge.tunnelMode == "MIXED"
         bridge.setTunnelMode("PROXY")
         assert bridge.tunnelMode == "PROXY"
+        # Seed multiple 5s stats samples & loss buckets so StatsPane paints area/line curves cleanly.
+        base_ms = int(time.time() * 1000)
+        bridge.controller.stats.reset_for_connect(base_ms)
+        bridge.controller.stats.ingest_cumulative(10_000, 2_000, base_ms + 5_000)
+        bridge.controller.stats.ingest_cumulative(30_000, 6_000, base_ms + 10_000)
+        bridge.controller.stats.record_probe(True, base_ms + 5_000)
+        bridge.controller.stats.record_probe(False, base_ms + 10_000)
+        snap = bridge.statsSnapshot
+        assert len(snap["losses"]) == 2
+        assert snap["curLossText"] == "100%"
+        assert snap["peakLossText"] == "100%"
+        assert snap["lossProbes"] == 2
+        assert snap["lossLost"] == 1
+        bridge.stateChanged.emit()
         # Exercise responsive tiling widths, all tabs, and all settings categories cleanly.
         win.setWidth(960)
         app.processEvents()

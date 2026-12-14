@@ -652,8 +652,12 @@ class ChumpyBridge(QtCore.QObject):
             for b in self.controller.stats.loss_buckets()
         ]
         peak_bps = max((max(s["rx"], s["tx"]) for s in samples), default=0.0)
-        cur_rx = samples[-1]["rx"] if samples else 0.0
-        cur_tx = samples[-1]["tx"] if samples else 0.0
+        cur_rx = self.controller.stats.last_rx_bps if samples else 0.0
+        cur_tx = self.controller.stats.last_tx_bps if samples else 0.0
+        cur_loss = losses[-1]["pct"] if losses else 0.0
+        peak_loss = max((b["pct"] for b in losses), default=0.0)
+        loss_probes = sum(b["sent"] for b in losses)
+        loss_lost = sum(b["lost"] for b in losses)
         frozen = (
             time.strftime("%H:%M", time.localtime(self.controller.stats.frozen_at_ms / 1000.0))
             if self.controller.stats.frozen_at_ms
@@ -667,6 +671,11 @@ class ChumpyBridge(QtCore.QObject):
             "peakText": f"{format_bytes(int(peak_bps))}/s",
             "rxSpeedText": f"{format_bytes(int(cur_rx))}/s",
             "txSpeedText": f"{format_bytes(int(cur_tx))}/s",
+            "curLoss": cur_loss,
+            "curLossText": f"{round(cur_loss)}%",
+            "peakLossText": f"{round(peak_loss)}%",
+            "lossProbes": loss_probes,
+            "lossLost": loss_lost,
             "sessionRxText": format_bytes(self.controller.stats.session_rx),
             "sessionTxText": format_bytes(self.controller.stats.session_tx),
             "frozenAtText": frozen,
