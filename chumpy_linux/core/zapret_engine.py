@@ -9,7 +9,14 @@ ZAPRET_QNUM = 221
 ZAPRET_FWMARK = 0x40000000
 ZAPRET_TCP_PORTS = "80,443,2053,2083,2087,2096,8443"
 ZAPRET_UDP_PORTS = "443,19294-19344,50000-50100"
-ZAPRET_STRATEGIES: tuple[str, ...] = ("general_alt9", "general", "simple_fake")
+ZAPRET_STRATEGIES: tuple[str, ...] = (
+    "general_alt9",
+    "general",
+    "general_alt",
+    "general_alt4",
+    "multidisorder",
+    "simple_fake",
+)
 
 
 def _trusted_nfqws_candidates() -> list[Path]:
@@ -52,6 +59,93 @@ def bundled_zapret_assets_dir() -> Path:
 def normalize_zapret_strategy(strategy: str | None) -> str:
     val = (strategy or "").strip().lower()
     return val if val in ZAPRET_STRATEGIES else "general_alt9"
+
+
+def _build_tcp_desync_args(
+    strat: str,
+    *,
+    is_google: bool,
+    tls_google: Path,
+    tls_4pda: Path,
+    tls_max: Path,
+    stun_bin: Path,
+) -> list[str]:
+    """Return TCP desync flags for the selected strategy and profile target."""
+    if strat == "general_alt9":
+        host = "www.google.com" if is_google else "ozon.ru"
+        return [
+            "--dpi-desync=hostfakesplit",
+            "--dpi-desync-repeats=4",
+            "--dpi-desync-fooling=ts",
+            f"--dpi-desync-hostfakesplit-mod=host={host}",
+        ]
+    if strat == "general":
+        seqovl = 681 if is_google else 568
+        pat = tls_google if is_google else tls_4pda
+        args = ["--dpi-desync=multisplit", f"--dpi-desync-split-seqovl={seqovl}", "--dpi-desync-split-pos=1"]
+        if pat.is_file():
+            args.append(f"--dpi-desync-split-seqovl-pattern={pat}")
+        return args
+    if strat == "general_alt":
+        seqovl = 652 if is_google else 568
+        pos = 2 if is_google else 1
+        pat = tls_google if is_google else tls_4pda
+        fake_tls = tls_google if is_google else tls_max
+        args = [
+            "--dpi-desync=fake,multisplit",
+            "--dpi-desync-repeats=6",
+            "--dpi-desync-fooling=ts",
+            f"--dpi-desync-split-seqovl={seqovl}",
+            f"--dpi-desync-split-pos={pos}",
+        ]
+        if pat.is_file():
+            args.append(f"--dpi-desync-split-seqovl-pattern={pat}")
+        if fake_tls.is_file():
+            args.append(f"--dpi-desync-fake-tls={fake_tls}")
+        if not is_google and tls_max.is_file():
+            args.append(f"--dpi-desync-fake-http={tls_max}")
+        return args
+    if strat == "general_alt4":
+        args = [
+            "--dpi-desync=fake,fakedsplit",
+            "--dpi-desync-repeats=6",
+            "--dpi-desync-fooling=badseq",
+            "--dpi-desync-badseq-increment=1000",
+            "--dpi-desync-split-pos=1",
+        ]
+        fake_tls = tls_google if is_google else (tls_max if tls_max.is_file() else tls_google)
+        if fake_tls.is_file():
+            args.append(f"--dpi-desync-fake-tls={fake_tls}")
+        if not is_google and tls_max.is_file():
+            args.append(f"--dpi-desync-fake-http={tls_max}")
+        return args
+    if strat == "multidisorder":
+        args = [
+            "--dpi-desync=fake,multidisorder",
+            "--dpi-desync-split-pos=1,midsld",
+            "--dpi-desync-repeats=8",
+            "--dpi-desync-fooling=ts,badseq",
+        ]
+        fake_tls = tls_google if is_google else (tls_4pda if tls_4pda.is_file() else tls_google)
+        if fake_tls.is_file():
+            args.append(f"--dpi-desync-fake-tls={fake_tls}")
+        if not is_google and tls_max.is_file():
+            args.append(f"--dpi-desync-fake-http={tls_max}")
+        return args
+
+    # Fallback: simple_fake
+    args = ["--dpi-desync=fake", "--dpi-desync-repeats=6", "--dpi-desync-fooling=ts"]
+    if is_google:
+        if tls_google.is_file():
+            args.append(f"--dpi-desync-fake-tls={tls_google}")
+        return args
+    if stun_bin.is_file():
+        args.append(f"--dpi-desync-fake-tls={stun_bin}")
+    if tls_google.is_file():
+        args.append(f"--dpi-desync-fake-tls={tls_google}")
+    if tls_max.is_file():
+        args.append(f"--dpi-desync-fake-http={tls_max}")
+    return args
 
 
 def build_nfqws_args(
@@ -110,48 +204,31 @@ def build_nfqws_args(
     if list_google.is_file():
         p_google.append(f"--hostlist={list_google}")
     p_google.append("--ip-id=zero")
-    if strat == "general_alt9":
-        p_google.extend(
-            [
-                "--dpi-desync=hostfakesplit",
-                "--dpi-desync-repeats=4",
-                "--dpi-desync-fooling=ts",
-                "--dpi-desync-hostfakesplit-mod=host=www.google.com",
-            ]
+    p_google.extend(
+        _build_tcp_desync_args(
+            strat,
+            is_google=True,
+            tls_google=tls_google,
+            tls_4pda=tls_4pda,
+            tls_max=tls_max,
+            stun_bin=stun_bin,
         )
-    elif strat == "general":
-        p_google.extend(["--dpi-desync=multisplit", "--dpi-desync-split-seqovl=681", "--dpi-desync-split-pos=1"])
-        if tls_google.is_file():
-            p_google.append(f"--dpi-desync-split-seqovl-pattern={tls_google}")
-    else:
-        p_google.extend(["--dpi-desync=fake", "--dpi-desync-repeats=6", "--dpi-desync-fooling=ts"])
-        if tls_google.is_file():
-            p_google.append(f"--dpi-desync-fake-tls={tls_google}")
+    )
     profiles.append(p_google)
 
     # 4. Catch-all direct/per-app TCP (excluding list-exclude & ipset-exclude) so split-tunneled apps also bypass DPI.
-    p_tcp = [f"--filter-tcp={ZAPRET_TCP_PORTS}", *excludes]
-    if strat == "general_alt9":
-        p_tcp.extend(
-            [
-                "--dpi-desync=hostfakesplit",
-                "--dpi-desync-repeats=4",
-                "--dpi-desync-fooling=ts",
-                "--dpi-desync-hostfakesplit-mod=host=ozon.ru",
-            ]
-        )
-    elif strat == "general":
-        p_tcp.extend(["--dpi-desync=multisplit", "--dpi-desync-split-seqovl=568", "--dpi-desync-split-pos=1"])
-        if tls_4pda.is_file():
-            p_tcp.append(f"--dpi-desync-split-seqovl-pattern={tls_4pda}")
-    else:
-        p_tcp.extend(["--dpi-desync=fake", "--dpi-desync-repeats=6", "--dpi-desync-fooling=ts"])
-        if stun_bin.is_file():
-            p_tcp.append(f"--dpi-desync-fake-tls={stun_bin}")
-        if tls_google.is_file():
-            p_tcp.append(f"--dpi-desync-fake-tls={tls_google}")
-        if tls_max.is_file():
-            p_tcp.append(f"--dpi-desync-fake-http={tls_max}")
+    p_tcp = [
+        f"--filter-tcp={ZAPRET_TCP_PORTS}",
+        *excludes,
+        *_build_tcp_desync_args(
+            strat,
+            is_google=False,
+            tls_google=tls_google,
+            tls_4pda=tls_4pda,
+            tls_max=tls_max,
+            stun_bin=stun_bin,
+        ),
+    ]
     profiles.append(p_tcp)
 
     # 5. Catch-all direct UDP 443 fallback (excluding private/RU lists).

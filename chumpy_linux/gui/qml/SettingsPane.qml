@@ -846,33 +846,37 @@ Flickable {
 
                 Rectangle {
                     width: parent.width
-                    height: 54
+                    height: stratCol.implicitHeight + 24
                     radius: 4
                     color: rgbaWithOpacity(colors.surfaceContainer, root.surfaceOpacity)
 
-                    Row {
-                        anchors.fill: parent
+                    Column {
+                        id: stratCol
+                        anchors.left: parent.left
+                        anchors.right: parent.right
+                        anchors.verticalCenter: parent.verticalCenter
                         anchors.leftMargin: 14
                         anchors.rightMargin: 14
                         spacing: 8
 
                         Text {
-                            anchors.verticalCenter: parent.verticalCenter
+                            width: parent.width
                             text: strings.connection_zapret_strategy || "Стратегия Zapret"
                             color: colors.onSurface
                             font.pixelSize: 13
                             elide: Text.ElideRight
-                            width: Math.max(0, parent.width - stratRow.width - 8)
                         }
 
-                        Row {
-                            id: stratRow
-                            anchors.verticalCenter: parent.verticalCenter
+                        Flow {
+                            width: parent.width
                             spacing: 6
                             Repeater {
                                 model: [
                                     { key: "general_alt9", label: "ALT9" },
                                     { key: "general", label: "General" },
+                                    { key: "general_alt", label: "ALT" },
+                                    { key: "general_alt4", label: "ALT4" },
+                                    { key: "multidisorder", label: "Disorder" },
                                     { key: "simple_fake", label: "Fake" }
                                 ]
                                 delegate: InfoChip {
