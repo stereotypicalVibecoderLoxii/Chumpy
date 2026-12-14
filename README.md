@@ -11,7 +11,7 @@
 ## Основные возможности и доработки
 - **Режимы работы:** `TUN` (через `chumpyd` / Polkit, `resolvectl` и обход локальной сети), `Proxy` (локальные SOCKS5/HTTP без прав root) и `Смешанный (Mixed)`.
 - **Протоколы и подписки:** `VLESS` (Reality, Vision, XHTTP/SplitHTTP), `VMess`, `Trojan`, `Shadowsocks`, `Hysteria2`, `WireGuard`, `SOCKS`, `HTTP`, балансировщики (`random`, `roundrobin`, `leastping`, `leastload`), Clash YAML, Xray/Sing-box JSON, кастомные `geosite`/`geoip` правила.
-- **Совместимость с Zapret (`0x40000000`):** маркировка исходящих VPN-сокетов Xray (`sockopt.mark`) и изолированная временная таблица `nftables`/`iptables` для TUN-интерфейса `chumpy0`, исключающая конфликт с `nfqws` при работе `Zapret` на `Direct`-трафике.
+- **Встроенный Zapret (`nfqws` + `0x40000000`):** Chumpy сам запускает собственный встроенный `bin/nfqws` (изолированная очередь `221` в `nftables`/`iptables`) для `Direct`-трафика и маркирует VPN/TUN-трафик меткой `0x40000000`, не завися от сторонних сервисов Zapret. Пресеты стратегий: `general_alt9`, `general`, `simple_fake`.
 - **Раздельный прокси и Zapret по программам:** выбор установленных (`.desktop`) и запущенных приложений с раздельным переключением `Без VPN` и включением `Zapret` для каждой выбранной программы.
 - **Интерфейс и мониторинг:** адаптивная двухпанельная/компактная раскладка Material 3 Expressive, 5-минутные графики скорости и потерь пакетов с отмоткой назад, недельная статистика, пакетный пинг, автозапуск с системой (`~/.config/autostart`).
 - **Интеграция с Wayland / Hyprland / Quickshell:** системный трей (`StatusNotifierItem`), `wl-copy`/`wl-paste`, импорт QR (`grim` + `zbarimg`), `chumpy://add/...`, CLI [`chumpyctl`](chumpyctl) с JSON-выводом.
@@ -25,7 +25,7 @@
 chumpy
 ```
 
-[`install.sh`](install.sh) проверяет наличие компонентов (`pacman`, `apt`, `dnf`, `zypper`), устанавливает только недостающие обязательные зависимости (при необходимости через `.venv --system-site-packages` и скачивание `Xray-core` в `bin/xray`) и регистрирует команды `chumpy` и `chumpyctl` в `~/.local/bin`. Уже установленные пакеты не перезаписываются. Для обновления одних ярлыков без проверки пакетов используйте `./install.sh --skip-deps`.
+[`install.sh`](install.sh) проверяет наличие компонентов (`pacman`, `apt`, `dnf`, `zypper`), устанавливает только недостающие обязательные зависимости (при необходимости через `.venv --system-site-packages`, скачивание `Xray-core` в `bin/xray` и `nfqws` из `bol-van/zapret` в `bin/nfqws`) и регистрирует команды `chumpy` и `chumpyctl` в `~/.local/bin`. Уже установленное не перезаписывается. Для обновления одних ярлыков без проверки пакетов используйте `./install.sh --skip-deps`.
 
 ### Горячие клавиши и интеграции
 - `Ctrl+1..4` / `Alt+1..4` — переключение вкладок · `Ctrl+Return` — подключить/отключить · `Ctrl+M` — сменить режим

@@ -19,6 +19,15 @@ import time
 from pathlib import Path
 
 from .xray_stats import LogRing, query_xray_outbound_totals
+from .zapret_engine import (
+    ZAPRET_FWMARK,
+    ZAPRET_QNUM,
+    ZAPRET_TCP_PORTS,
+    ZAPRET_UDP_PORTS,
+    build_nfqws_args,
+    bundled_zapret_assets_dir,
+    resolve_nfqws_binary,
+)
 
 _TUN_NAME_RE = re.compile(r"^[A-Za-z0-9_.-]{1,15}$")
 
@@ -58,13 +67,14 @@ class TunSessionRunner:
     def __init__(self) -> None:
         self._lock = threading.RLock()
         self._proc: subprocess.Popen | None = None
+        self._nfqws_proc: subprocess.Popen | None = None
         self._cfg_file: Path | None = None
         self._xray_bin: Path | None = None
         self._api_port: int = 0
         self._tun_name: str | None = None
         self._dns_applied = False
         self._zapret_nft_applied = False
-        self._zapret_ipt_rules: set[tuple[str, str]] = set()
+        self._zapret_ipt_rules: list[tuple[str, str, list[str]]] = []
         self._session_seq = 0
         self.logs = LogRing()
         self.last_error: str | None = None
@@ -72,6 +82,10 @@ class TunSessionRunner:
     def is_running(self) -> bool:
         with self._lock:
             return self._proc is not None and self._proc.poll() is None
+
+    def is_zapret_running(self) -> bool:
+        with self._lock:
+            return self._nfqws_proc is not None and self._nfqws_proc.poll() is None
 
     def start(
         self,
@@ -82,6 +96,9 @@ class TunSessionRunner:
         tun_name: str | None = None,
         dns_servers: list[str] | None = None,
         zapret_compat: bool = False,
+        zapret_strategy: str = "general_alt9",
+        zapret_assets_dir: str | None = None,
+        nfqws_bin_path: str | None = None,
     ) -> None:
         self.stop()
         if tun_name and not _TUN_NAME_RE.fullmatch(tun_name):
@@ -145,7 +162,13 @@ class TunSessionRunner:
             if self._session_seq != seq:
                 return
         if tun_name and zapret_compat:
-            self._apply_zapret_bypass(tun_name, seq=seq)
+            queue_active = self._start_builtin_nfqws(
+                nfqws_bin_path=nfqws_bin_path,
+                assets_dir=zapret_assets_dir,
+                strategy=zapret_strategy,
+                seq=seq,
+            )
+            self._apply_zapret_bypass(tun_name, queue_active=queue_active, seq=seq)
         if tun_name and validated_dns:
             self._apply_dns(tun_name, validated_dns, seq=seq)
 
@@ -211,8 +234,71 @@ class TunSessionRunner:
                 pass
         self._dns_applied = False
 
-    def _apply_zapret_bypass(self, tun_name: str, seq: int | None = None) -> None:
-        """Mark packets routed into the TUN device with Zapret fwmark 0x40000000 so nfqws ignores VPN traffic."""
+    def _start_builtin_nfqws(
+        self,
+        *,
+        nfqws_bin_path: str | None,
+        assets_dir: str | None,
+        strategy: str,
+        seq: int,
+    ) -> bool:
+        """Start Chumpy's bundled bin/nfqws on isolated queue 221; returns True if running."""
+        try:
+            nfqws_bin = resolve_nfqws_binary(nfqws_bin_path)
+        except Exception as exc:
+            self.logs.append(f"[chumpyd] Built-in Zapret unavailable ({exc}); running mark-only compatibility")
+            return False
+
+        zapret_assets = Path(assets_dir) if assets_dir else bundled_zapret_assets_dir()
+        cmd = [
+            str(nfqws_bin),
+            *build_nfqws_args(zapret_assets, strategy, qnum=ZAPRET_QNUM, fwmark=ZAPRET_FWMARK),
+        ]
+        with self._lock:
+            if self._session_seq != seq:
+                return False
+            self._stop_builtin_nfqws()
+            try:
+                proc = subprocess.Popen(
+                    cmd,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.STDOUT,
+                    text=True,
+                    bufsize=1,
+                )
+            except Exception as exc:
+                self.logs.append(f"[chumpyd] Failed to launch built-in nfqws: {exc}")
+                return False
+            self._nfqws_proc = proc
+            threading.Thread(target=self._drain_logs, args=(proc,), daemon=True).start()
+
+        time.sleep(0.15)
+        with self._lock:
+            if self._session_seq != seq:
+                return False
+            if proc.poll() is not None:
+                self.logs.append(f"[chumpyd] Built-in nfqws exited early with code {proc.returncode}")
+                self._nfqws_proc = None
+                return False
+            self.logs.append(f"[chumpyd] Built-in Zapret (nfqws) started: strategy={strategy}, qnum={ZAPRET_QNUM}")
+            return True
+
+    def _stop_builtin_nfqws(self) -> None:
+        with self._lock:
+            proc = self._nfqws_proc
+            self._nfqws_proc = None
+            if proc is not None and proc.poll() is None:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=2.5)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait(timeout=1.5)
+
+    def _apply_zapret_bypass(
+        self, tun_name: str, *, queue_active: bool = False, seq: int | None = None
+    ) -> None:
+        """Install isolated nftables/iptables rules: mark TUN traffic 0x40000000 and queue direct traffic to built-in nfqws."""
         if not _TUN_NAME_RE.fullmatch(tun_name):
             return
         with self._lock:
@@ -221,16 +307,30 @@ class TunSessionRunner:
             self._clear_zapret_bypass()
             nft = shutil.which("nft")
             if nft:
+                queue_chains = ""
+                if queue_active:
+                    queue_chains = (
+                        "    chain post_queue {\n"
+                        "        type filter hook postrouting priority -150; policy accept;\n"
+                        f'        oifname != "lo" oifname != "{tun_name}" meta mark and {hex(ZAPRET_FWMARK)} == 0 tcp dport {{{ZAPRET_TCP_PORTS}}} ct original packets 1-6 queue num {ZAPRET_QNUM} bypass\n'
+                        f'        oifname != "lo" oifname != "{tun_name}" meta mark and {hex(ZAPRET_FWMARK)} == 0 udp dport {{{ZAPRET_UDP_PORTS}}} ct original packets 1-6 queue num {ZAPRET_QNUM} bypass\n'
+                        "    }\n"
+                        "    chain pre_queue {\n"
+                        "        type filter hook prerouting priority filter; policy accept;\n"
+                        f'        iifname != "lo" iifname != "{tun_name}" meta mark and {hex(ZAPRET_FWMARK)} == 0 tcp sport {{{ZAPRET_TCP_PORTS}}} ct reply packets 1-3 queue num {ZAPRET_QNUM} bypass\n'
+                        "    }\n"
+                    )
                 for expr in (
-                    f'oifname "{tun_name}" meta mark set meta mark | 0x40000000',
-                    f'oifname "{tun_name}" meta mark == 0 meta mark set 0x40000000',
+                    f'oifname "{tun_name}" meta mark set meta mark | {hex(ZAPRET_FWMARK)}',
+                    f'oifname "{tun_name}" meta mark == 0 meta mark set {hex(ZAPRET_FWMARK)}',
                 ):
                     script = (
                         "table inet chumpy_zapret {\n"
-                        "    chain post {\n"
+                        "    chain post_mark {\n"
                         "        type filter hook postrouting priority -160; policy accept;\n"
                         f"        {expr}\n"
                         "    }\n"
+                        f"{queue_chains}"
                         "}\n"
                     )
                     try:
@@ -248,20 +348,66 @@ class TunSessionRunner:
                         pass
 
             # Fallback to iptables/ip6tables mangle table if nft is unavailable or failed.
+            ipt_tcp = ZAPRET_TCP_PORTS.replace("-", ":")
+            ipt_udp = ZAPRET_UDP_PORTS.replace("-", ":")
+            mark_masked = f"{hex(ZAPRET_FWMARK)}/{hex(ZAPRET_FWMARK)}"
             for bin_name in ("iptables", "ip6tables"):
                 cmd = shutil.which(bin_name)
                 if not cmd:
                     continue
-                try:
-                    res = subprocess.run(
-                        [cmd, "-t", "mangle", "-I", "POSTROUTING", "1", "-o", tun_name, "-j", "MARK", "--or-mark", "0x40000000"],
-                        capture_output=True,
-                        timeout=3.0,
+                loop_cidr = "::1/128" if bin_name == "ip6tables" else "127.0.0.0/8"
+                specs: list[tuple[str, list[str]]] = [
+                    ("POSTROUTING", ["-o", tun_name, "-j", "MARK", "--or-mark", hex(ZAPRET_FWMARK)])
+                ]
+                if queue_active:
+                    specs.extend(
+                        [
+                            (
+                                "POSTROUTING",
+                                [
+                                    "!", "-o", tun_name,
+                                    "!", "-d", loop_cidr,
+                                    "-p", "tcp", "-m", "multiport", "--dports", ipt_tcp,
+                                    "-m", "connbytes", "--connbytes-dir=original", "--connbytes-mode=packets", "--connbytes", "1:6",
+                                    "-m", "mark", "!", "--mark", mark_masked,
+                                    "-j", "NFQUEUE", "--queue-num", str(ZAPRET_QNUM), "--queue-bypass",
+                                ],
+                            ),
+                            (
+                                "POSTROUTING",
+                                [
+                                    "!", "-o", tun_name,
+                                    "!", "-d", loop_cidr,
+                                    "-p", "udp", "-m", "multiport", "--dports", ipt_udp,
+                                    "-m", "connbytes", "--connbytes-dir=original", "--connbytes-mode=packets", "--connbytes", "1:6",
+                                    "-m", "mark", "!", "--mark", mark_masked,
+                                    "-j", "NFQUEUE", "--queue-num", str(ZAPRET_QNUM), "--queue-bypass",
+                                ],
+                            ),
+                            (
+                                "PREROUTING",
+                                [
+                                    "!", "-i", tun_name,
+                                    "!", "-s", loop_cidr,
+                                    "-p", "tcp", "-m", "multiport", "--sports", ipt_tcp,
+                                    "-m", "connbytes", "--connbytes-dir=reply", "--connbytes-mode=packets", "--connbytes", "1:3",
+                                    "-m", "mark", "!", "--mark", mark_masked,
+                                    "-j", "NFQUEUE", "--queue-num", str(ZAPRET_QNUM), "--queue-bypass",
+                                ],
+                            ),
+                        ]
                     )
-                    if res.returncode == 0:
-                        self._zapret_ipt_rules.add((cmd, tun_name))
-                except Exception:
-                    pass
+                for chain, spec in specs:
+                    try:
+                        res = subprocess.run(
+                            [cmd, "-t", "mangle", "-I", chain, "1", *spec],
+                            capture_output=True,
+                            timeout=3.0,
+                        )
+                        if res.returncode == 0:
+                            self._zapret_ipt_rules.append((cmd, chain, spec))
+                    except Exception:
+                        pass
 
             if not self._zapret_ipt_rules:
                 self.logs.append("[chumpyd] Zapret TUN bypass rule could not be installed (neither nft nor iptables succeeded)")
@@ -285,26 +431,28 @@ class TunSessionRunner:
             elif not nft:
                 self._zapret_nft_applied = False
 
-            for cmd, iface in list(self._zapret_ipt_rules):
+            remaining: list[tuple[str, str, list[str]]] = []
+            for cmd, chain, spec in self._zapret_ipt_rules:
                 cleared = False
                 for _ in range(4):
                     try:
                         res = subprocess.run(
-                            [cmd, "-t", "mangle", "-D", "POSTROUTING", "-o", iface, "-j", "MARK", "--or-mark", "0x40000000"],
+                            [cmd, "-t", "mangle", "-D", chain, *spec],
                             capture_output=True,
                             text=True,
                             timeout=2.0,
                         )
                         err = (res.stderr or "").lower()
                         if res.returncode != 0:
-                            if "does not exist" in err or "no chain/target/match" in err or "bad rule" in err or not cleared:
+                            if "does not exist" in err or "no chain/target/match" in err or "bad rule" in err:
                                 cleared = True
                             break
                         cleared = True
                     except Exception:
                         break
-                if cleared:
-                    self._zapret_ipt_rules.discard((cmd, iface))
+                if not cleared:
+                    remaining.append((cmd, chain, spec))
+            self._zapret_ipt_rules = remaining
 
     def stats(self) -> tuple[int, int] | None:
         with self._lock:
@@ -319,6 +467,7 @@ class TunSessionRunner:
             self._session_seq += 1
             self._revert_dns()
             self._clear_zapret_bypass()
+            self._stop_builtin_nfqws()
             proc = self._proc
             self._proc = None
             if proc is not None and proc.poll() is None:
@@ -400,15 +549,22 @@ def serve_daemon(socket_path: Path, uid: int | None = None, oneshot: bool = Fals
                     tun_name=req.get("tun_name"),
                     dns_servers=req.get("dns_servers"),
                     zapret_compat=bool(req.get("zapret_compat", False)),
+                    zapret_strategy=str(req.get("zapret_strategy") or "general_alt9"),
+                    zapret_assets_dir=req.get("zapret_assets_dir"),
+                    nfqws_bin_path=req.get("nfqws_bin"),
                 )
-                resp = {"ok": True}
+                resp = {"ok": True, "zapret_running": runner.is_zapret_running()}
             elif cmd == "stop":
                 runner.stop()
                 resp = {"ok": True}
                 if oneshot:
                     stop_event.set()
             elif cmd == "status":
-                resp = {"ok": True, "running": runner.is_running()}
+                resp = {
+                    "ok": True,
+                    "running": runner.is_running(),
+                    "zapret_running": runner.is_zapret_running(),
+                }
             elif cmd == "stats":
                 st = runner.stats()
                 resp = {

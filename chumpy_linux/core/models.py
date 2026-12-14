@@ -417,6 +417,7 @@ class ConnectionSettings:
     auto_reconnect: bool = False
     bypass_lan: bool = True
     zapret_compat: bool = False
+    zapret_strategy: str = "general_alt9"
     direct_apps: tuple[str, ...] = ()
     zapret_apps: tuple[str, ...] = ()
     random_local_port: bool = False

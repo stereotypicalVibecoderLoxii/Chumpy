@@ -52,10 +52,10 @@ from chumpy_linux.core.latency import measure_profiles_batch
 from chumpy_linux.core.app_discovery import discover_apps
 from chumpy_linux.core.daemon import resolve_xray_binary
 from chumpy_linux.core.xray_stats import BUCKET_MS, WINDOW_MS
+from chumpy_linux.core.zapret_engine import nfqws_available, normalize_zapret_strategy
 from chumpy_linux.core.wayland import (
     copy_to_clipboard,
     decode_qr_from_image,
-    detect_zapret_running,
     generate_qr_png,
     is_autostart_enabled,
     read_clipboard,
@@ -130,9 +130,6 @@ class ChumpyBridge(QtCore.QObject):
         self._cached_logs = ""
         self._busy_error = ""
         self._rainbow_hue = 0.0
-        self._tick_count = 0
-        self._zapret_running = detect_zapret_running()
-        self._zapret_checking = False
         self._split_apps: list[dict] = []
         self._split_apps_loading = False
         self._split_apps_dirty = False
@@ -191,26 +188,6 @@ class ChumpyBridge(QtCore.QObject):
         self.dataChanged.emit()
 
     def _on_tick(self) -> None:
-        self._tick_count += 1
-        if self._tick_count % 5 == 0 and not self._zapret_checking:
-            self._zapret_checking = True
-
-            def _check_zapret() -> None:
-                try:
-                    running = detect_zapret_running()
-                except Exception:
-                    running = False
-
-                def _finish() -> None:
-                    self._zapret_checking = False
-                    if running != self._zapret_running:
-                        self._zapret_running = running
-                        self.settingsChanged.emit()
-
-                self._post_to_main(_finish)
-
-            threading.Thread(target=_check_zapret, daemon=True).start()
-
         if self.controller.state == TunnelState.UP:
             if self._logs_open:
                 self.refreshCoreLogs()
@@ -857,9 +834,11 @@ class ChumpyBridge(QtCore.QObject):
             "autoReconnect": c.auto_reconnect,
             "bypassLan": c.bypass_lan,
             "zapretCompat": c.zapret_compat,
+            "zapretStrategy": c.zapret_strategy,
             "directAppsCount": direct_cnt,
             "zapretAppsCount": zapret_cnt,
-            "zapretRunning": self._zapret_running,
+            "zapretInstalled": nfqws_available(),
+            "zapretRunning": self.controller.zapret_active,
             "randomLocalPort": c.random_local_port,
             "localSocksPort": c.local_socks_port,
             "localHttpPort": c.local_http_port,
@@ -881,6 +860,10 @@ class ChumpyBridge(QtCore.QObject):
     @QtCore.Property("QVariantList", notify=splitAppsChanged)
     def splitAppsModel(self) -> list[dict]:
         return self._split_apps
+
+    @QtCore.Property(bool, notify=stateChanged)
+    def zapretRunning(self) -> bool:
+        return self.controller.zapret_active
 
     # ------------------------------------------------------------------ Actions / Slots
 
@@ -1416,6 +1399,8 @@ class ChumpyBridge(QtCore.QObject):
                 self._conn = replace(c, bypass_lan=bool(value))
             elif key == "zapretCompat":
                 self._conn = replace(c, zapret_compat=bool(value))
+            elif key == "zapretStrategy":
+                self._conn = replace(c, zapret_strategy=normalize_zapret_strategy(str(value)))
             elif key == "autoReconnect":
                 self._conn = replace(c, auto_reconnect=bool(value))
             elif key == "randomLocalPort":

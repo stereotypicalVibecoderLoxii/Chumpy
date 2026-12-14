@@ -256,6 +256,59 @@ ensure_required_deps() {
             fi
         fi
     fi
+
+    # 4. Ensure bundled Zapret nfqws binary only if bin/nfqws is not present yet.
+    if [ ! -x "${ROOT}/bin/nfqws" ]; then
+        local z_plat=""
+        case "$(uname -m)" in
+            x86_64|amd64) z_plat="linux-x86_64" ;;
+            i686|i386) z_plat="linux-x86" ;;
+            aarch64|arm64) z_plat="linux-arm64" ;;
+            armv7*|armv6*) z_plat="linux-arm" ;;
+            *)
+                echo "[install] Unsupported arch '$(uname -m)' for built-in nfqws; skipping."
+                ;;
+        esac
+        if [ -n "${z_plat}" ]; then
+            local z_pkgs=()
+            command -v curl >/dev/null 2>&1 || z_pkgs+=(curl)
+            command -v tar >/dev/null 2>&1 || z_pkgs+=(tar)
+            if [ "${#z_pkgs[@]}" -gt 0 ]; then
+                echo "[install] Installing tools needed to download nfqws: ${z_pkgs[*]}"
+                install_pkg "${pm}" "${z_pkgs[@]}" || true
+            fi
+            if command -v curl >/dev/null 2>&1 && command -v tar >/dev/null 2>&1; then
+                local z_tag=""
+                z_tag="$(curl -fsSL "https://api.github.com/repos/bol-van/zapret/releases/latest" \
+                    | "${py}" -c "import json,sys; print(json.load(sys.stdin).get('tag_name',''))" 2>/dev/null || true)"
+                if [ -n "${z_tag}" ]; then
+                    echo "[install] Downloading built-in Zapret nfqws (${z_tag}, ${z_plat}) into ${ROOT}/bin/nfqws..."
+                    local z_tmp
+                    z_tmp="$(mktemp -d)"
+                    if curl -fsSL "https://github.com/bol-van/zapret/releases/download/${z_tag}/zapret-${z_tag}.tar.gz" -o "${z_tmp}/zapret.tar.gz"; then
+                        if tar -xzf "${z_tmp}/zapret.tar.gz" -C "${z_tmp}"; then
+                            local nfqws_found=""
+                            nfqws_found="$(find "${z_tmp}" -type f -path "*/binaries/${z_plat}/nfqws" | head -n1 || true)"
+                            if [ -n "${nfqws_found}" ]; then
+                                mkdir -p "${ROOT}/bin"
+                                cp "${nfqws_found}" "${ROOT}/bin/nfqws"
+                                chmod +x "${ROOT}/bin/nfqws"
+                            else
+                                echo "[install] nfqws binary for ${z_plat} not found inside archive."
+                            fi
+                        else
+                            echo "[install] Failed to extract zapret archive; place nfqws manually at ${ROOT}/bin/nfqws."
+                        fi
+                    else
+                        echo "[install] Failed to download built-in nfqws; place it manually at ${ROOT}/bin/nfqws."
+                    fi
+                    rm -rf "${z_tmp}"
+                else
+                    echo "[install] Failed to resolve latest bol-van/zapret release; place nfqws manually at ${ROOT}/bin/nfqws."
+                fi
+            fi
+        fi
+    fi
 }
 
 if [ "${SKIP_DEPS}" -eq 0 ]; then

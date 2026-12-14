@@ -80,6 +80,7 @@ def test_settings_and_daily_traffic_roundtrip(tmp_path):
         tunnel_mode=TunnelMode.MIXED,
         local_socks_port=11808,
         zapret_compat=True,
+        zapret_strategy="general",
         direct_apps=("qbittorrent",),
         zapret_apps=("discord", "Discord"),
     )
@@ -88,6 +89,7 @@ def test_settings_and_daily_traffic_roundtrip(tmp_path):
     assert loaded.tunnel_mode == TunnelMode.MIXED
     assert loaded.local_socks_port == 11808
     assert loaded.zapret_compat is True
+    assert loaded.zapret_strategy == "general"
     assert loaded.direct_apps == ("qbittorrent",)
     assert loaded.zapret_apps == ("discord", "Discord")
 

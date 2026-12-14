@@ -22,9 +22,10 @@ from .latency import find_free_ports, probe_via_socks5
 from .models import ConnectionSettings, Profile, ProfileType, TunnelMode, TunnelState
 from .storage import ChumpyStorage
 from .subscription_service import download_file
-from .wayland import detect_zapret_running, runtime_socket_dir, send_notification
+from .wayland import runtime_socket_dir, send_notification
 from .xray_config import TUN_DNS_PEER_V4, ZAPRET_FWMARK, build_full_config
 from .xray_stats import StatsTracker
+from .zapret_engine import bundled_zapret_assets_dir, resolve_nfqws_binary
 
 
 SYSTEM_DAEMON_SOCK = Path("/run/chumpy/chumpyd.sock")
@@ -126,6 +127,7 @@ class TunnelController:
         self.active_http_port: int = 0
         self.active_api_port: int = 0
         self.live_ping_ms: int | None = None
+        self.zapret_active: bool = False
         self.stats = StatsTracker()
 
         self._local_runner = TunSessionRunner()
@@ -248,14 +250,16 @@ class TunnelController:
 
                 dns_hosts = _resolve_outbound_hosts(members or [target]) if needs_tun else None
                 direct_dns = _discover_physical_dns() if needs_tun else None
-                effective_zapret = bool(
-                    conn.zapret_compat
-                    or conn.zapret_apps
-                    or (conn.direct_apps and detect_zapret_running())
-                )
+                effective_zapret = bool(conn.zapret_compat or conn.zapret_apps)
                 can_mark = needs_tun or os.geteuid() == 0
                 zapret_mark = ZAPRET_FWMARK if (effective_zapret and can_mark) else 0
                 direct_no_zapret_mark = ZAPRET_FWMARK if (conn.direct_apps and can_mark) else 0
+                nfqws_bin: str | None = None
+                if needs_tun and effective_zapret:
+                    try:
+                        nfqws_bin = str(resolve_nfqws_binary())
+                    except Exception:
+                        nfqws_bin = None
 
                 raw_cfg = build_full_config(
                     target,
@@ -300,6 +304,9 @@ class TunnelController:
                             "tun_name": conn.tun_name,
                             "dns_servers": [TUN_DNS_PEER_V4],
                             "zapret_compat": effective_zapret,
+                            "zapret_strategy": conn.zapret_strategy,
+                            "zapret_assets_dir": str(bundled_zapret_assets_dir()),
+                            "nfqws_bin": nfqws_bin,
                         },
                         timeout=12.0,
                     )
@@ -336,6 +343,7 @@ class TunnelController:
                     self.active_socks_port = socks_port
                     self.active_http_port = http_port
                     self.live_ping_ms = None
+                    self.zapret_active = bool(res.get("zapret_running")) if needs_tun else False
                     self.stats.reset_for_connect()
                     self._last_daily_flush = time.monotonic()
                     self._pending_daily_rx = 0
@@ -393,6 +401,7 @@ class TunnelController:
             self.stats.mark_disconnected()
             self.state = TunnelState.DOWN
             self.live_ping_ms = None
+            self.zapret_active = False
             self.active_socks_port = 0
             self.active_http_port = 0
             self.active_api_port = 0
@@ -408,6 +417,7 @@ class TunnelController:
                     self.stats.mark_disconnected()
                     self.state = TunnelState.DOWN
                     self.live_ping_ms = None
+                    self.zapret_active = False
                     self.active_socks_port = 0
                     self.active_http_port = 0
                     self.active_api_port = 0
@@ -562,9 +572,13 @@ class TunnelController:
         if sock is not None:
             try:
                 res = _daemon_rpc(sock, {"cmd": "status"}, timeout=1.5)
-                return bool(res.get("ok") and res.get("running"))
+                ok = bool(res.get("ok") and res.get("running"))
+                self.zapret_active = bool(res.get("zapret_running")) if ok else False
+                return ok
             except Exception:
+                self.zapret_active = False
                 return False
+        self.zapret_active = False
         return self._local_runner.is_running()
 
     def _query_totals(self) -> tuple[int, int] | None:
@@ -624,6 +638,7 @@ class TunnelController:
                 self.stats.mark_disconnected()
                 self.state = TunnelState.DOWN
                 self.live_ping_ms = None
+                self.zapret_active = False
                 self.active_socks_port = 0
                 self.active_http_port = 0
                 self.active_api_port = 0

@@ -31,6 +31,7 @@ from .models import (
     TunnelMode,
     UiSettings,
 )
+from .zapret_engine import normalize_zapret_strategy
 
 
 def default_data_dir() -> Path:
@@ -716,6 +717,7 @@ class ChumpyStorage:
                 auto_reconnect=bool(raw.get("auto_reconnect", False)),
                 bypass_lan=bool(raw.get("bypass_lan", True)),
                 zapret_compat=bool(raw.get("zapret_compat", False)),
+                zapret_strategy=normalize_zapret_strategy(raw.get("zapret_strategy")),
                 direct_apps=_app_tuple(raw.get("direct_apps")),
                 zapret_apps=_app_tuple(raw.get("zapret_apps")),
                 random_local_port=bool(raw.get("random_local_port", False)),

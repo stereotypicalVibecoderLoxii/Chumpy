@@ -361,9 +361,14 @@ def test_daemon_zapret_nft_bypass_and_cleanup(monkeypatch):
     monkeypatch.setattr("chumpy_linux.core.daemon.subprocess.run", fake_run)
 
     runner = TunSessionRunner()
-    runner._apply_zapret_bypass("chumpy0")
+    runner._apply_zapret_bypass("chumpy0", queue_active=True)
     assert runner._zapret_nft_applied is True
-    assert any(cmd == ["/usr/bin/nft", "-f", "-"] and "chumpy_zapret" in (inp or "") for cmd, inp in calls)
+    assert any(
+        cmd == ["/usr/bin/nft", "-f", "-"]
+        and "chumpy_zapret" in (inp or "")
+        and "queue num 221 bypass" in (inp or "")
+        for cmd, inp in calls
+    )
 
     runner._clear_zapret_bypass()
     assert runner._zapret_nft_applied is False
@@ -383,11 +388,41 @@ def test_daemon_zapret_nft_bypass_and_cleanup(monkeypatch):
 
     monkeypatch.setattr("chumpy_linux.core.daemon.shutil.which", fake_which_both)
     monkeypatch.setattr("chumpy_linux.core.daemon.subprocess.run", fake_run_nft_fails)
-    runner._apply_zapret_bypass("chumpy0")
+    runner._apply_zapret_bypass("chumpy0", queue_active=True)
     assert runner._zapret_nft_applied is False
-    assert ("/usr/bin/iptables", "chumpy0") in runner._zapret_ipt_rules
+    assert any(cmd == "/usr/bin/iptables" for cmd, _, _ in runner._zapret_ipt_rules)
     runner._clear_zapret_bypass()
     assert not runner._zapret_ipt_rules
+
+
+def test_builtin_zapret_strategies_dry_run():
+    import subprocess
+    from chumpy_linux.core.zapret_engine import (
+        ZAPRET_STRATEGIES,
+        build_nfqws_args,
+        bundled_zapret_assets_dir,
+        resolve_nfqws_binary,
+    )
+
+    assets = bundled_zapret_assets_dir()
+    assert (assets / "list-general.txt").is_file()
+    for strat in ZAPRET_STRATEGIES:
+        args = build_nfqws_args(assets, strat)
+        assert "--qnum=221" in args
+        assert "--dpi-desync-fwmark=0x40000000" in args
+
+    try:
+        nfqws_bin = resolve_nfqws_binary()
+    except FileNotFoundError:
+        return
+    for strat in ZAPRET_STRATEGIES:
+        res = subprocess.run(
+            [str(nfqws_bin), "--dry-run", *build_nfqws_args(assets, strat)],
+            capture_output=True,
+            text=True,
+            timeout=5.0,
+        )
+        assert res.returncode == 0, f"{strat}: {res.stdout}\n{res.stderr}"
 
 
 def test_custom_block_precedes_split_apps():

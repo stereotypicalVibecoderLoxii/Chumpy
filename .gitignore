@@ -8,6 +8,7 @@ build/
 dist/
 .venv/
 bin/xray
+bin/nfqws
 *.tmp
 *.part
 .DS_Store

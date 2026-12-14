@@ -170,17 +170,7 @@ def set_autostart_enabled(
 
 
 def detect_zapret_running() -> bool:
-    """Return True if a local zapret packet-desync daemon (nfqws/tpws) is running."""
-    proc_root = Path("/proc")
-    if proc_root.is_dir():
-        for entry in proc_root.iterdir():
-            if not entry.name.isdigit():
-                continue
-            try:
-                comm = (entry / "comm").read_text(encoding="utf-8", errors="ignore").strip()
-            except OSError:
-                continue
-            if comm in ("nfqws", "tpws"):
-                return True
-        return False
-    return False
+    """Return True if Chumpy's built-in Zapret binary (bin/nfqws) is installed and ready."""
+    from .zapret_engine import nfqws_available
+
+    return nfqws_available()

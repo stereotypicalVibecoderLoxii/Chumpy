@@ -823,7 +823,7 @@ Flickable {
                 }
             }
 
-            // Group 1b: Zapret DPI-bypass compatibility & Per-app split proxy / Zapret.
+            // Group 1b: Built-in Zapret DPI-bypass & Per-app split proxy / Zapret.
             Column {
                 width: parent.width
                 spacing: 2
@@ -831,10 +831,63 @@ Flickable {
                 ToggleCardRow {
                     isFirst: true; isLast: false
                     iconName: "ic_tune"
-                    titleText: strings.connection_zapret_compat || "Совместимость с Zapret"
-                    hintText: (strings.connection_zapret_compat_hint || "") + " · " + (conn.zapretRunning ? (strings.connection_zapret_active || "nfqws активен") : (strings.connection_zapret_inactive || "nfqws не найден"))
+                    titleText: strings.connection_zapret_compat || "Встроенный Zapret (DPI-обход)"
+                    hintText: {
+                        var statusTxt = chumpy.zapretRunning
+                            ? (strings.connection_zapret_active || "Встроенный nfqws запущен")
+                            : (conn.zapretInstalled
+                                ? (strings.connection_zapret_inactive || "Встроенный nfqws готов")
+                                : (strings.connection_zapret_missing || "Нет bin/nfqws — запустите install.sh"))
+                        return (strings.connection_zapret_compat_hint || "") + " · " + statusTxt
+                    }
                     checked: conn.zapretCompat === true
                     onToggled: function(v) { chumpy.updateConnSetting("zapretCompat", v) }
+                }
+
+                Rectangle {
+                    width: parent.width
+                    height: 54
+                    radius: 4
+                    color: rgbaWithOpacity(colors.surfaceContainer, root.surfaceOpacity)
+
+                    Row {
+                        anchors.fill: parent
+                        anchors.leftMargin: 14
+                        anchors.rightMargin: 14
+                        spacing: 8
+
+                        Text {
+                            anchors.verticalCenter: parent.verticalCenter
+                            text: strings.connection_zapret_strategy || "Стратегия Zapret"
+                            color: colors.onSurface
+                            font.pixelSize: 13
+                            elide: Text.ElideRight
+                            width: Math.max(0, parent.width - stratRow.width - 8)
+                        }
+
+                        Row {
+                            id: stratRow
+                            anchors.verticalCenter: parent.verticalCenter
+                            spacing: 6
+                            Repeater {
+                                model: [
+                                    { key: "general_alt9", label: "ALT9" },
+                                    { key: "general", label: "General" },
+                                    { key: "simple_fake", label: "Fake" }
+                                ]
+                                delegate: InfoChip {
+                                    required property var modelData
+                                    readonly property bool sel: (conn.zapretStrategy || "general_alt9") === modelData.key
+                                    value: modelData.label
+                                    compact: true
+                                    containerColor: sel ? colors.primary : colors.secondaryContainer
+                                    contentColor: sel ? colors.onPrimary : colors.onSecondaryContainer
+                                    clickable: true
+                                    onClicked: chumpy.updateConnSetting("zapretStrategy", modelData.key)
+                                }
+                            }
+                        }
+                    }
                 }
 
                 Rectangle {
