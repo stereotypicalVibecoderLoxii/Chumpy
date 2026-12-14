@@ -284,8 +284,8 @@ def test_tun_filters_loopback_dns_and_bracketed_ipv6():
     )
 
 
-def test_zapret_mark_and_game_optimization_config(tmp_path):
-    from chumpy_linux.core.xray_config import GAME_DOMAINS, GAME_UDP_PORTS, ZAPRET_FWMARK
+def test_zapret_mark_and_split_apps_config(tmp_path):
+    from chumpy_linux.core.xray_config import DIRECT_NO_ZAPRET_TAG, ZAPRET_FWMARK
 
     xray_bin = Path(__file__).resolve().parent.parent / "bin" / "xray"
     assets_geo = Path(__file__).resolve().parent.parent / "assets" / "geo"
@@ -308,28 +308,29 @@ def test_zapret_mark_and_game_optimization_config(tmp_path):
                 tunnel_mode=TunnelMode.TUN,
                 routing_mode=RoutingMode.DISABLED,
                 zapret_compat=True,
-                game_optimization=True,
+                direct_apps=("qbittorrent", "steam"),
+                zapret_apps=("discord", "Discord"),
             ),
             api_port=18080,
             zapret_mark=ZAPRET_FWMARK,
+            direct_no_zapret_mark=ZAPRET_FWMARK,
         )
     )
     proxy_ob = next(ob for ob in cfg["outbounds"] if ob["tag"] == "proxy")
     direct_ob = next(ob for ob in cfg["outbounds"] if ob["tag"] == "direct")
+    direct_nz_ob = next(ob for ob in cfg["outbounds"] if ob["tag"] == DIRECT_NO_ZAPRET_TAG)
     assert proxy_ob["streamSettings"]["sockopt"]["mark"] == 0x40000000
     assert "mark" not in direct_ob["streamSettings"]["sockopt"]
+    assert direct_nz_ob["streamSettings"]["sockopt"]["mark"] == 0x40000000
 
     rules = cfg["routing"]["rules"]
-    assert any(r.get("domain") == list(GAME_DOMAINS) and r.get("outboundTag") == "direct" for r in rules)
-    assert any(
-        r.get("network") == "udp" and r.get("port") == GAME_UDP_PORTS and r.get("outboundTag") == "direct"
-        for r in rules
-    )
+    assert any(r.get("process") == ["qbittorrent", "steam"] and r.get("outboundTag") == DIRECT_NO_ZAPRET_TAG for r in rules)
+    assert any(r.get("process") == ["discord", "Discord"] and r.get("outboundTag") == "direct" for r in rules)
 
     if xray_bin.is_file():
         import subprocess
 
-        cfg_file = tmp_path / "zapret-game.json"
+        cfg_file = tmp_path / "zapret-split.json"
         cfg_file.write_text(json.dumps(cfg), encoding="utf-8")
         res = subprocess.run(
             [str(xray_bin), "run", "-test", "-c", str(cfg_file)],
@@ -389,13 +390,13 @@ def test_daemon_zapret_nft_bypass_and_cleanup(monkeypatch):
     assert not runner._zapret_ipt_rules
 
 
-def test_custom_block_precedes_game_optimization():
+def test_custom_block_precedes_split_apps():
     from chumpy_linux.core.models import CustomRouting
 
     p = Profile(
-        id="p-custom-game",
+        id="p-cb",
         type=ProfileType.VLESS,
-        remarks="GameCustom",
+        remarks="SplitBlock",
         server="198.51.100.1",
         server_port=443,
         password="11111111-1111-1111-1111-111111111111",
@@ -409,16 +410,18 @@ def test_custom_block_precedes_game_optimization():
             p,
             ConnectionSettings(
                 tunnel_mode=TunnelMode.TUN,
-                game_optimization=True,
-                custom_routing=CustomRouting(enabled=True, blocked=("domain:steampowered.com",)),
+                direct_apps=("qbittorrent",),
+                zapret_apps=("discord",),
+                custom_routing=CustomRouting(enabled=True, blocked=("domain:ads.example",)),
             ),
             api_port=18080,
         )
     )
     rules = cfg["routing"]["rules"]
     block_idx = next(i for i, r in enumerate(rules) if r.get("outboundTag") == "block")
-    game_idx = next(i for i, r in enumerate(rules) if r.get("outboundTag") == "direct" and "domain:steampowered.com" in (r.get("domain") or []))
-    assert block_idx < game_idx
+    app_idx = next(i for i, r in enumerate(rules) if r.get("process") == ["qbittorrent"])
+    assert block_idx < app_idx
+
 
 
 

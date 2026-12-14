@@ -49,6 +49,7 @@ from chumpy_linux.core.subscription_service import (
     parse_chumpy_deeplink,
 )
 from chumpy_linux.core.latency import measure_profiles_batch
+from chumpy_linux.core.app_discovery import discover_apps
 from chumpy_linux.core.daemon import resolve_xray_binary
 from chumpy_linux.core.xray_stats import BUCKET_MS, WINDOW_MS
 from chumpy_linux.core.wayland import (
@@ -87,6 +88,7 @@ class ChumpyBridge(QtCore.QObject):
     stateChanged = QtCore.Signal()
     dataChanged = QtCore.Signal()
     settingsChanged = QtCore.Signal()
+    splitAppsChanged = QtCore.Signal()
     toastRequested = QtCore.Signal(str, bool)
     importSucceeded = QtCore.Signal()
     qrGenerated = QtCore.Signal(str, str)
@@ -131,6 +133,9 @@ class ChumpyBridge(QtCore.QObject):
         self._tick_count = 0
         self._zapret_running = detect_zapret_running()
         self._zapret_checking = False
+        self._split_apps: list[dict] = []
+        self._split_apps_loading = False
+        self._split_apps_dirty = False
         self._auto_refresh_attempted: set[str] = set()
         self._wallpaper_path: Path | None = self._find_wallpaper_file()
         self._wallpaper_hues: list[float] = extract_wallpaper_hues(self._wallpaper_path)
@@ -838,6 +843,12 @@ class ChumpyBridge(QtCore.QObject):
             else None
         )
         sub_routing_available = bool(sel_prof and sel_prof.routing_rules.strip())
+        if self._split_apps:
+            direct_cnt = sum(1 for r in self._split_apps if r.get("bypassVpn") and not r.get("useZapret"))
+            zapret_cnt = sum(1 for r in self._split_apps if r.get("bypassVpn") and r.get("useZapret"))
+        else:
+            direct_cnt = len({a.lower() for a in c.direct_apps})
+            zapret_cnt = len({a.lower() for a in c.zapret_apps})
         return {
             "tunnelMode": c.tunnel_mode.value,
             "routingMode": c.routing_mode.value,
@@ -846,7 +857,8 @@ class ChumpyBridge(QtCore.QObject):
             "autoReconnect": c.auto_reconnect,
             "bypassLan": c.bypass_lan,
             "zapretCompat": c.zapret_compat,
-            "gameOptimization": c.game_optimization,
+            "directAppsCount": direct_cnt,
+            "zapretAppsCount": zapret_cnt,
             "zapretRunning": self._zapret_running,
             "randomLocalPort": c.random_local_port,
             "localSocksPort": c.local_socks_port,
@@ -865,6 +877,10 @@ class ChumpyBridge(QtCore.QObject):
                 "stageOrder": [s.value for s in c.custom_routing.stage_order],
             },
         }
+
+    @QtCore.Property("QVariantList", notify=splitAppsChanged)
+    def splitAppsModel(self) -> list[dict]:
+        return self._split_apps
 
     # ------------------------------------------------------------------ Actions / Slots
 
@@ -1400,8 +1416,6 @@ class ChumpyBridge(QtCore.QObject):
                 self._conn = replace(c, bypass_lan=bool(value))
             elif key == "zapretCompat":
                 self._conn = replace(c, zapret_compat=bool(value))
-            elif key == "gameOptimization":
-                self._conn = replace(c, game_optimization=bool(value))
             elif key == "autoReconnect":
                 self._conn = replace(c, auto_reconnect=bool(value))
             elif key == "randomLocalPort":
@@ -1424,6 +1438,105 @@ class ChumpyBridge(QtCore.QObject):
             return
         self.storage.save_connection_settings(self._conn)
         self.settingsChanged.emit()
+
+    def _recompute_split_app_flags(self, rows: list[dict]) -> list[dict]:
+        direct_low = {a.lower() for a in self._conn.direct_apps}
+        zapret_low = {a.lower() for a in self._conn.zapret_apps}
+        out: list[dict] = []
+        for row in rows:
+            row_aliases = [str(a).lower() for a in (row.get("aliases") or [row.get("process", "")])]
+            out.append(
+                {
+                    **row,
+                    "bypassVpn": any(a in direct_low or a in zapret_low for a in row_aliases),
+                    "useZapret": any(a in zapret_low for a in row_aliases),
+                }
+            )
+        return out
+
+    @QtCore.Slot()
+    def refreshSplitApps(self) -> None:
+        if self._split_apps_loading:
+            self._split_apps_dirty = True
+            return
+        self._split_apps_loading = True
+        self._split_apps_dirty = False
+        direct = self._conn.direct_apps
+        zapret = self._conn.zapret_apps
+        lang = self._lang()
+
+        def _worker() -> None:
+            try:
+                rows = discover_apps(direct, zapret, lang=lang)
+            except Exception:
+                rows = []
+
+            def _apply() -> None:
+                self._split_apps_loading = False
+                # Re-sync flags against the latest self._conn in case toggles changed mid-scan.
+                self._split_apps = self._recompute_split_app_flags(rows)
+                self.splitAppsChanged.emit()
+                self.settingsChanged.emit()
+                if self._split_apps_dirty:
+                    self._split_apps_dirty = False
+                    self.refreshSplitApps()
+
+            self._post_to_main(_apply)
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    @QtCore.Slot(str, "QVariant", bool, bool)
+    def setAppSplitMode(self, proc_key: str, aliases, bypass_vpn: bool, use_zapret: bool) -> None:
+        if hasattr(aliases, "toVariant"):
+            aliases = aliases.toVariant()
+        raw_aliases = aliases if isinstance(aliases, (list, tuple)) else []
+        tokens = list(dict.fromkeys(str(t).strip() for t in (proc_key, *raw_aliases) if t is not None and str(t).strip()))
+        if not tokens:
+            return
+        tok_low = {t.lower() for t in tokens}
+        new_direct = [a for a in self._conn.direct_apps if a.lower() not in tok_low]
+        new_zapret = [a for a in self._conn.zapret_apps if a.lower() not in tok_low]
+        if bypass_vpn:
+            target_list = new_zapret if use_zapret else new_direct
+            existing_low = {a.lower() for a in target_list}
+            for t in tokens:
+                if t.lower() not in existing_low:
+                    target_list.append(t)
+                    existing_low.add(t.lower())
+        self._conn = replace(
+            self._conn,
+            direct_apps=tuple(new_direct),
+            zapret_apps=tuple(new_zapret),
+        )
+        self.storage.save_connection_settings(self._conn)
+        self._split_apps = self._recompute_split_app_flags(self._split_apps)
+        self.splitAppsChanged.emit()
+        self.settingsChanged.emit()
+
+    @QtCore.Slot(str, bool)
+    def addManualSplitApp(self, proc_name: str, use_zapret: bool = False) -> None:
+        cleaned = proc_name.strip()
+        if not cleaned:
+            return
+        low = cleaned.lower()
+        if not any(
+            low in {str(a).lower() for a in (r.get("aliases") or [r.get("process", "")])}
+            for r in self._split_apps
+        ):
+            self._split_apps.insert(
+                0,
+                {
+                    "id": cleaned,
+                    "title": cleaned,
+                    "process": cleaned,
+                    "aliases": [cleaned],
+                    "running": False,
+                    "bypassVpn": True,
+                    "useZapret": bool(use_zapret),
+                },
+            )
+        self.setAppSplitMode(cleaned, [cleaned], True, use_zapret)
+        self.refreshSplitApps()
 
     # ------------------------------------------------------------------ Wallpapers & Fonts
 

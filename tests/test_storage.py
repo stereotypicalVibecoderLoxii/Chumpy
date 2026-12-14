@@ -80,14 +80,40 @@ def test_settings_and_daily_traffic_roundtrip(tmp_path):
         tunnel_mode=TunnelMode.MIXED,
         local_socks_port=11808,
         zapret_compat=True,
-        game_optimization=True,
+        direct_apps=("qbittorrent",),
+        zapret_apps=("discord", "Discord"),
     )
     store.save_connection_settings(conn)
     loaded = store.load_connection_settings()
     assert loaded.tunnel_mode == TunnelMode.MIXED
     assert loaded.local_socks_port == 11808
     assert loaded.zapret_compat is True
-    assert loaded.game_optimization is True
+    assert loaded.direct_apps == ("qbittorrent",)
+    assert loaded.zapret_apps == ("discord", "Discord")
+
+    from chumpy_linux.core.app_discovery import discover_apps
+
+    apps_dir = tmp_path / "apps"
+    apps_dir.mkdir()
+    (apps_dir / "discord.desktop").write_text(
+        "[Desktop Entry]\nType=Application\nName=Discord\nExec=env WAYLAND=1 flatpak run --branch=stable com.discordapp.Discord %u\n",
+        encoding="utf-8",
+    )
+    (apps_dir / "wrapped.desktop").write_text(
+        '[Desktop Entry]\nType=Application\nName=WrappedApp\nExec=sh -c "firefox --new-window"\n',
+        encoding="utf-8",
+    )
+    rows = discover_apps(("qbittorrent", "Firefox"), ("com.discordapp.Discord",), desktop_dirs=[apps_dir])
+    disc = next(r for r in rows if r["process"] == "com.discordapp.Discord")
+    assert disc["bypassVpn"] is True
+    assert disc["useZapret"] is True
+    ff = next(r for r in rows if r["process"] == "firefox")
+    assert ff["bypassVpn"] is True
+    assert ff["useZapret"] is False
+    qb = next(r for r in rows if r["process"] == "qbittorrent")
+    assert qb["bypassVpn"] is True
+    assert qb["useZapret"] is False
+    assert discover_apps((), (), desktop_dirs=[]) == [] or all(r["running"] for r in discover_apps((), (), desktop_dirs=[]))
 
     from chumpy_linux.core.wayland import autostart_desktop_path, is_autostart_enabled, set_autostart_enabled
 

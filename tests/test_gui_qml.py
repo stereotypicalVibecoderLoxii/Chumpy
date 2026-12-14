@@ -225,6 +225,16 @@ def test_i18n_parity_and_backdrop_dim_tone_and_zero_percent(tmp_path):
     bridge.saveCustomRouting({"enabled": True, "blockedText": "ads.com", "customGeosite": True})
     assert bridge.connSettings["customRouting"]["customGeosite"] is True
 
+    bridge.setAppSplitMode("firefox", ["firefox"], True, False)
+    assert bridge.connSettings["directAppsCount"] == 1
+    assert bridge.connSettings["zapretAppsCount"] == 0
+    bridge.setAppSplitMode("firefox", ["firefox"], True, True)
+    assert bridge.connSettings["directAppsCount"] == 0
+    assert bridge.connSettings["zapretAppsCount"] == 1
+    bridge.setAppSplitMode("firefox", ["firefox"], False, False)
+    assert bridge.connSettings["directAppsCount"] == 0
+    assert bridge.connSettings["zapretAppsCount"] == 0
+
     bridge.controller.shutdown()
     store.close()
 

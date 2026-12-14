@@ -689,6 +689,17 @@ class ChumpyStorage:
                 socks_port = 10808
             if not (1024 <= http_port <= 65535):
                 http_port = 10809
+            def _app_tuple(val: object) -> tuple[str, ...]:
+                if not isinstance(val, (list, tuple)):
+                    return ()
+                return tuple(
+                    dict.fromkeys(
+                        str(x).strip()
+                        for x in val
+                        if x is not None and str(x).strip()
+                    )
+                )
+
             return ConnectionSettings(
                 selected_subscription_id=raw.get("selected_subscription_id") or None,
                 selected_profile_id=raw.get("selected_profile_id") or None,
@@ -705,7 +716,8 @@ class ChumpyStorage:
                 auto_reconnect=bool(raw.get("auto_reconnect", False)),
                 bypass_lan=bool(raw.get("bypass_lan", True)),
                 zapret_compat=bool(raw.get("zapret_compat", False)),
-                game_optimization=bool(raw.get("game_optimization", False)),
+                direct_apps=_app_tuple(raw.get("direct_apps")),
+                zapret_apps=_app_tuple(raw.get("zapret_apps")),
                 random_local_port=bool(raw.get("random_local_port", False)),
                 local_socks_port=socks_port,
                 local_http_port=http_port,
@@ -723,6 +735,8 @@ class ChumpyStorage:
             payload["routing_mode"] = settings.routing_mode.value
             payload["servers_sort"] = settings.servers_sort.value
             payload["dns_servers"] = list(settings.dns_servers)
+            payload["direct_apps"] = list(settings.direct_apps)
+            payload["zapret_apps"] = list(settings.zapret_apps)
             payload["custom_routing"]["blocked"] = list(settings.custom_routing.blocked)
             payload["custom_routing"]["direct"] = list(settings.custom_routing.direct)
             payload["custom_routing"]["proxy"] = list(settings.custom_routing.proxy)

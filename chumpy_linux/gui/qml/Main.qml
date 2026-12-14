@@ -45,7 +45,7 @@ ApplicationWindow {
     }
 
     function hasModalOpen() {
-        return routingDlg.opened || wpDlg.opened || activeServersPane().hasOverlayOpen() || activeSettingsPane().hasOverlayOpen()
+        return routingDlg.opened || wpDlg.opened || splitAppsDlg.opened || activeServersPane().hasOverlayOpen() || activeSettingsPane().hasOverlayOpen()
     }
 
     // Minimize cleanly to tray on close when tray is enabled (ideal for Hyprland/Wayland).
@@ -137,6 +137,7 @@ ApplicationWindow {
         onActivated: {
             if (routingDlg.opened) routingDlg.close()
             else if (wpDlg.opened) wpDlg.close()
+            else if (splitAppsDlg.opened) splitAppsDlg.close()
             else if (win.activeServersPane().closeTopOverlay()) {}
             else if (win.activeSettingsPane().closeTopOverlay()) {}
             else if (win.settingsOpen) win.settingsOpen = false
@@ -258,6 +259,7 @@ ApplicationWindow {
                     visible: win.settingsOpen
                     onOpenWallpaperDialog: wpDlg.open()
                     onOpenCustomRoutingDialog: routingDlg.open()
+                    onOpenSplitAppsDialog: splitAppsDlg.open()
                 }
             }
         }
@@ -299,6 +301,7 @@ ApplicationWindow {
             visible: win.settingsOpen
             onOpenWallpaperDialog: wpDlg.open()
             onOpenCustomRoutingDialog: routingDlg.open()
+            onOpenSplitAppsDialog: splitAppsDlg.open()
         }
 
         FloatingBottomBar {
@@ -349,4 +352,5 @@ ApplicationWindow {
 
     CustomRoutingDialog { id: routingDlg }
     WallpaperDialog { id: wpDlg }
+    SplitAppsDialog { id: splitAppsDlg }
 }

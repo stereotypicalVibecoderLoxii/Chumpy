@@ -20,6 +20,7 @@ from .models import (
 
 PROXY_TAG = "proxy"
 DIRECT_TAG = "direct"
+DIRECT_NO_ZAPRET_TAG = "direct-no-zapret"
 BLOCK_TAG = "block"
 SOCKS_TAG = "socks"
 HTTP_TAG = "http"
@@ -35,36 +36,6 @@ OBSERVATORY_PROBE_INTERVAL = "1m"
 ZAPRET_FWMARK = 0x40000000
 
 OBSERVING_STRATEGIES = frozenset({"leastping", "leastload"})
-
-# Game launchers, store CDNs, voice (Discord) & common game UDP ports routed directly (Bypass + Zapret).
-GAME_DOMAINS: tuple[str, ...] = (
-    "domain:steampowered.com",
-    "domain:steamcommunity.com",
-    "domain:steamcontent.com",
-    "domain:steamstatic.com",
-    "domain:valve.net",
-    "domain:discord.com",
-    "domain:discord.gg",
-    "domain:discordapp.com",
-    "domain:discord.media",
-    "domain:discordapp.net",
-    "domain:epicgames.com",
-    "domain:riotgames.com",
-    "domain:leagueoflegends.com",
-    "domain:valorant.com",
-    "domain:battlenet.com",
-    "domain:blizzard.com",
-    "domain:ea.com",
-    "domain:ubisoft.com",
-    "domain:roblox.com",
-    "domain:minecraft.net",
-    "domain:mojang.com",
-    "domain:faceit.com",
-    "domain:wargaming.net",
-    "domain:lesta.ru",
-    "domain:gaijin.net",
-)
-GAME_UDP_PORTS = "3074,3478-3497,5000-5500,7000-9000,19294-19344,27000-27200,30000-35000,50000-50100"
 
 
 def _compute_routed_ip_blocks() -> tuple[str, ...]:
@@ -517,6 +488,7 @@ def build_full_config(
     dns_hosts: dict[str, list[str]] | None = None,
     direct_dns_servers: list[str] | None = None,
     zapret_mark: int = 0,
+    direct_no_zapret_mark: int = 0,
 ) -> str:
     """Build complete Xray JSON config for TUN, PROXY, or MIXED mode."""
     members = members or []
@@ -604,6 +576,21 @@ def build_full_config(
             "streamSettings": {"sockopt": {"domainStrategy": "UseIP"}},
         }
     )
+    use_marked_direct = bool(needs_tun and settings.direct_apps and direct_no_zapret_mark > 0)
+    if use_marked_direct:
+        outbounds.append(
+            {
+                "tag": DIRECT_NO_ZAPRET_TAG,
+                "protocol": "freedom",
+                "settings": {},
+                "streamSettings": {
+                    "sockopt": {
+                        "domainStrategy": "UseIP",
+                        "mark": direct_no_zapret_mark,
+                    }
+                },
+            }
+        )
     outbounds.append(
         {
             "tag": BLOCK_TAG,
@@ -623,7 +610,9 @@ def build_full_config(
         custom=settings.custom_routing,
         has_api=api_port > 0,
         needs_tun=needs_tun,
-        game_optimization=settings.game_optimization,
+        direct_apps=settings.direct_apps if needs_tun else (),
+        zapret_apps=settings.zapret_apps if needs_tun else (),
+        use_marked_direct=use_marked_direct,
     )
 
     dns_block = (
@@ -680,7 +669,9 @@ def _build_routing(
     custom: CustomRouting,
     has_api: bool,
     needs_tun: bool = False,
-    game_optimization: bool = False,
+    direct_apps: tuple[str, ...] = (),
+    zapret_apps: tuple[str, ...] = (),
+    use_marked_direct: bool = False,
 ) -> dict:
     routing: dict = {"domainStrategy": "AsIs"}
     if balanced:
@@ -706,21 +697,26 @@ def _build_routing(
             proxy_dns_rule["outboundTag"] = PROXY_TAG
         rules.append(proxy_dns_rule)
 
-    def _append_game_rules() -> None:
-        if not game_optimization:
-            return
-        # Split-tunnel game services & voice UDP directly so they bypass VPN and can use Zapret.
-        rules.append({"type": "field", "domain": list(GAME_DOMAINS), "outboundTag": DIRECT_TAG})
-        rules.append(
-            {
-                "type": "field",
-                "network": "udp",
-                "port": GAME_UDP_PORTS,
-                "outboundTag": DIRECT_TAG,
-            }
-        )
+    def _append_process_rules() -> None:
+        if direct_apps:
+            rules.append(
+                {
+                    "type": "field",
+                    "process": list(direct_apps),
+                    "outboundTag": DIRECT_NO_ZAPRET_TAG if use_marked_direct else DIRECT_TAG,
+                }
+            )
+        if zapret_apps:
+            rules.append(
+                {
+                    "type": "field",
+                    "process": list(zapret_apps),
+                    "outboundTag": DIRECT_TAG,
+                }
+            )
 
     if custom.enabled:
+        process_inserted = False
         for stage in custom.stage_order:
             entries = (
                 custom.blocked
@@ -738,7 +734,11 @@ def _build_routing(
             )
             balancer = BALANCER_TAG if (balanced and stage == CustomRouteStage.PROXY) else None
             rules.extend(_custom_route_rules(entries, outbound, balancer))
-        _append_game_rules()
+            if stage == CustomRouteStage.BLOCKED:
+                _append_process_rules()
+                process_inserted = True
+        if not process_inserted:
+            _append_process_rules()
         catch: dict = {"type": "field", "network": "tcp,udp"}
         if balanced:
             catch["balancerTag"] = BALANCER_TAG
@@ -746,7 +746,7 @@ def _build_routing(
             catch["outboundTag"] = PROXY_TAG
         rules.append(catch)
     else:
-        _append_game_rules()
+        _append_process_rules()
         effective = (
             RoutingMode.DISABLED
             if mode == RoutingMode.GLOBAL and not profile_rules.strip()

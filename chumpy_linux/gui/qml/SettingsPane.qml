@@ -15,6 +15,7 @@ Flickable {
 
     signal openWallpaperDialog()
     signal openCustomRoutingDialog()
+    signal openSplitAppsDialog()
 
     readonly property var ui: chumpy.uiSettings
     readonly property var conn: chumpy.connSettings
@@ -822,7 +823,7 @@ Flickable {
                 }
             }
 
-            // Group 1b: Zapret DPI-bypass compatibility & Game split-tunneling.
+            // Group 1b: Zapret DPI-bypass compatibility & Per-app split proxy / Zapret.
             Column {
                 width: parent.width
                 spacing: 2
@@ -836,13 +837,64 @@ Flickable {
                     onToggled: function(v) { chumpy.updateConnSetting("zapretCompat", v) }
                 }
 
-                ToggleCardRow {
-                    isFirst: false; isLast: true
-                    iconName: "ic_speed_normal"
-                    titleText: strings.connection_game_opt || "Оптимизация игр (Direct + Zapret)"
-                    hintText: strings.connection_game_opt_hint || ""
-                    checked: conn.gameOptimization === true
-                    onToggled: function(v) { chumpy.updateConnSetting("gameOptimization", v) }
+                Rectangle {
+                    width: parent.width
+                    height: 66
+                    topLeftRadius: 4; topRightRadius: 4
+                    bottomLeftRadius: 24; bottomRightRadius: 24
+                    color: rgbaWithOpacity(colors.surfaceContainer, root.surfaceOpacity)
+
+                    Row {
+                        anchors.fill: parent
+                        anchors.margins: 14
+                        spacing: 12
+
+                        SvgIcon {
+                            anchors.verticalCenter: parent.verticalCenter
+                            sourceName: "ic_apps"
+                            tintColor: colors.primary
+                            iconSize: 22
+                        }
+
+                        Column {
+                            anchors.verticalCenter: parent.verticalCenter
+                            width: Math.max(0, parent.width - 66)
+                            spacing: 2
+                            Text {
+                                text: strings.connection_split_apps || "Раздельный прокси и Zapret"
+                                color: colors.onSurface
+                                font.pixelSize: 14
+                                font.weight: Font.Medium
+                                elide: Text.ElideRight
+                                width: parent.width
+                            }
+                            Text {
+                                text: {
+                                    var d = conn.directAppsCount || 0
+                                    var z = conn.zapretAppsCount || 0
+                                    if (d === 0 && z === 0) return strings.connection_split_apps_all_vpn || "Все программы идут через VPN"
+                                    return (strings.connection_split_apps_direct || "Без VPN") + ": " + d + " · " + (strings.connection_split_apps_zapret || "Zapret") + ": " + z
+                                }
+                                color: colors.onSurfaceVariant
+                                font.pixelSize: 12
+                                elide: Text.ElideRight
+                                width: parent.width
+                            }
+                        }
+
+                        SvgIcon {
+                            anchors.verticalCenter: parent.verticalCenter
+                            sourceName: "ic_chevron_right"
+                            tintColor: colors.onSurfaceVariant
+                            iconSize: 20
+                        }
+                    }
+
+                    MouseArea {
+                        anchors.fill: parent
+                        cursorShape: Qt.PointingHandCursor
+                        onClicked: root.openSplitAppsDialog()
+                    }
                 }
             }
 
