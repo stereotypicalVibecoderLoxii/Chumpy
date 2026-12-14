@@ -11,6 +11,9 @@ Flickable {
 
     readonly property var stats: chumpy.statsSnapshot
     property bool logsOpen: false
+    property int viewSpanSec: 300
+    property int rewindSec: 0
+    readonly property int maxWindowSec: Math.round((stats.windowMs || 300000) / 1000)
 
     contentHeight: col.implicitHeight + bottomReserve + 40
     clip: true
@@ -21,18 +24,135 @@ Flickable {
         return Qt.rgba(c.r, c.g, c.b, alpha)
     }
 
+    function viewEndMs() {
+        var refMs = (chumpy.tunnelState === "UP" || !(stats.frozenAtMs > 0))
+            ? (stats.nowMs || Date.now())
+            : stats.frozenAtMs
+        return refMs - rewindSec * 1000
+    }
+
+    function formatOffsetLabel(secBack) {
+        if (secBack <= 0) return strings.stats_live || "Сейчас"
+        var um = strings.stats_unit_m || "м"
+        var us = strings.stats_unit_s || "с"
+        var m = Math.floor(secBack / 60)
+        var s = secBack % 60
+        if (m > 0 && s > 0) return "-" + m + um + " " + s + us
+        if (m > 0) return "-" + m + um
+        return "-" + s + us
+    }
+
+    function repaintCharts() {
+        trafficCanvas.requestPaint()
+        lossCanvas.requestPaint()
+        weekCanvas.requestPaint()
+    }
+
+    function paintAreaSeries(ctx, w, h, pts, valKey, maxVal, strokeHex, fillAlpha, valKey2, strokeHex2) {
+        ctx.clearRect(0, 0, w, h)
+        var spanMs = Math.max(10000, root.viewSpanSec * 1000)
+        var vEnd = root.viewEndMs()
+        var vStart = vEnd - spanMs
+        var bucketMs = stats.bucketMs || 5000
+
+        // Subtle baseline & mid grid.
+        var gridClr = Qt.color(colors.outlineVariant || colors.onSurfaceVariant)
+        ctx.strokeStyle = Qt.rgba(gridClr.r, gridClr.g, gridClr.b, 0.25).toString()
+        ctx.lineWidth = 1
+        ctx.beginPath()
+        ctx.moveTo(0, h - 6); ctx.lineTo(w, h - 6)
+        ctx.moveTo(0, Math.round(h / 2)); ctx.lineTo(w, Math.round(h / 2))
+        ctx.stroke()
+
+        var vis = []
+        for (var i = 0; i < pts.length; i++) {
+            var p = pts[i]
+            if (p.ts >= vStart - bucketMs && p.ts <= vEnd + bucketMs) {
+                vis.push(p)
+            }
+        }
+        if (vis.length === 0) {
+            ctx.fillStyle = colors.onSurfaceVariant.toString()
+            ctx.font = "12px " + (chumpy.activeFontFamily || "Inter")
+            ctx.textAlign = "center"
+            ctx.fillText(strings.stats_waiting || "Ждём данных…", w / 2, h / 2)
+            return
+        }
+
+        function xAt(ts) { return ((ts - vStart) / spanMs) * w }
+        function yAt(v) { return h - 6 - (Math.min(maxVal, Math.max(0, v)) / maxVal) * (h - 14) }
+
+        ctx.save()
+        ctx.beginPath()
+        ctx.rect(0, 0, w, h)
+        ctx.clip()
+
+        if (vis.length === 1) {
+            var sx = xAt(vis[0].ts)
+            var sy = yAt(vis[0][valKey] || 0)
+            ctx.fillStyle = strokeHex
+            ctx.beginPath()
+            ctx.arc(sx, sy, 3.5, 0, Math.PI * 2)
+            ctx.fill()
+            if (valKey2 && strokeHex2) {
+                var sy2 = yAt(vis[0][valKey2] || 0)
+                ctx.fillStyle = strokeHex2
+                ctx.beginPath()
+                ctx.arc(sx, sy2, 3.0, 0, Math.PI * 2)
+                ctx.fill()
+            }
+            ctx.restore()
+            return
+        }
+
+        var clr = Qt.color(strokeHex)
+        ctx.fillStyle = Qt.rgba(clr.r, clr.g, clr.b, fillAlpha).toString()
+        ctx.beginPath()
+        ctx.moveTo(xAt(vis[0].ts), h - 6)
+        for (var j = 0; j < vis.length; j++) {
+            ctx.lineTo(xAt(vis[j].ts), yAt(vis[j][valKey] || 0))
+        }
+        ctx.lineTo(xAt(vis[vis.length - 1].ts), h - 6)
+        ctx.closePath()
+        ctx.fill()
+
+        ctx.strokeStyle = strokeHex
+        ctx.lineWidth = 2.5
+        ctx.beginPath()
+        for (var k = 0; k < vis.length; k++) {
+            var xk = xAt(vis[k].ts)
+            var yk = yAt(vis[k][valKey] || 0)
+            if (k === 0) ctx.moveTo(xk, yk)
+            else ctx.lineTo(xk, yk)
+        }
+        ctx.stroke()
+
+        if (valKey2 && strokeHex2) {
+            ctx.strokeStyle = strokeHex2
+            ctx.lineWidth = 2.0
+            ctx.beginPath()
+            for (var u = 0; u < vis.length; u++) {
+                var xu = xAt(vis[u].ts)
+                var yu = yAt(vis[u][valKey2] || 0)
+                if (u === 0) ctx.moveTo(xu, yu)
+                else ctx.lineTo(xu, yu)
+            }
+            ctx.stroke()
+        }
+        ctx.restore()
+    }
+
+    onViewSpanSecChanged: {
+        var maxRew = Math.max(0, maxWindowSec - viewSpanSec)
+        if (rewindSec > maxRew) rewindSec = maxRew
+        repaintCharts()
+    }
+    onRewindSecChanged: repaintCharts()
+
     Connections {
         target: chumpy
-        function onStateChanged() {
-            trafficCanvas.requestPaint()
-            lossCanvas.requestPaint()
-            weekCanvas.requestPaint()
-        }
-        function onSettingsChanged() {
-            trafficCanvas.requestPaint()
-            lossCanvas.requestPaint()
-            weekCanvas.requestPaint()
-        }
+        function onStateChanged() { root.repaintCharts() }
+        function onSettingsChanged() { root.repaintCharts() }
     }
 
     Column {
@@ -139,12 +259,130 @@ Flickable {
             }
         }
 
-        // Live 15m Traffic Chart.
+        // 5m Window & Rewind Controls for Traffic + Packet Loss charts.
+        Rectangle {
+            width: parent.width
+            radius: 20
+            color: rgbaWithOpacity(colors.surfaceContainer, root.surfaceOpacity)
+            implicitHeight: timeCtrlCol.implicitHeight + 20
+
+            Column {
+                id: timeCtrlCol
+                anchors.left: parent.left
+                anchors.right: parent.right
+                anchors.top: parent.top
+                anchors.margins: 12
+                spacing: 6
+
+                Row {
+                    width: parent.width
+                    spacing: 6
+
+                    Text {
+                        anchors.verticalCenter: parent.verticalCenter
+                        text: (strings.stats_rewind_back || "Отмотка") + " (" + (strings.stats_window || "5 мин") + ")"
+                        color: colors.onSurface
+                        font.pixelSize: 13
+                        font.weight: Font.Medium
+                        width: parent.width - zoomRow.width - 6
+                    }
+
+                    Row {
+                        id: zoomRow
+                        spacing: 4
+
+                        Repeater {
+                            model: [
+                                { sec: 60, n: "1" },
+                                { sec: 120, n: "2" },
+                                { sec: 300, n: "5" }
+                            ]
+                            delegate: Rectangle {
+                                width: 34; height: 24; radius: 12
+                                color: root.viewSpanSec === modelData.sec ? colors.primaryContainer : colors.surfaceContainerHigh
+                                Text {
+                                    anchors.centerIn: parent
+                                    text: modelData.n + (strings.stats_unit_m || "м")
+                                    color: root.viewSpanSec === modelData.sec ? colors.onPrimaryContainer : colors.onSurfaceVariant
+                                    font.pixelSize: 11
+                                    font.weight: Font.Medium
+                                }
+                                MouseArea {
+                                    anchors.fill: parent
+                                    cursorShape: Qt.PointingHandCursor
+                                    onClicked: root.viewSpanSec = modelData.sec
+                                }
+                            }
+                        }
+
+                        Rectangle {
+                            width: liveLbl.implicitWidth + 14; height: 24; radius: 12
+                            color: root.rewindSec === 0 ? colors.secondaryContainer : colors.primary
+                            Text {
+                                id: liveLbl
+                                anchors.centerIn: parent
+                                text: root.rewindSec > 0 ? (strings.stats_live || "Сейчас") : (strings.stats_oldest || "К началу")
+                                color: root.rewindSec === 0 ? colors.onSecondaryContainer : colors.onPrimary
+                                font.pixelSize: 11
+                                font.weight: Font.Medium
+                            }
+                            MouseArea {
+                                anchors.fill: parent
+                                cursorShape: Qt.PointingHandCursor
+                                onClicked: {
+                                    if (root.rewindSec > 0) {
+                                        root.rewindSec = 0
+                                    } else {
+                                        if (root.viewSpanSec >= root.maxWindowSec) root.viewSpanSec = 60
+                                        root.rewindSec = Math.max(0, root.maxWindowSec - root.viewSpanSec)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                Row {
+                    width: parent.width
+                    spacing: 8
+                    visible: root.viewSpanSec < root.maxWindowSec
+
+                    Text {
+                        anchors.verticalCenter: parent.verticalCenter
+                        text: root.formatOffsetLabel(root.rewindSec + root.viewSpanSec)
+                        color: colors.onSurfaceVariant
+                        font.pixelSize: 11
+                        width: 44
+                    }
+
+                    Slider {
+                        id: rewindSlider
+                        width: parent.width - 104
+                        from: 0
+                        to: Math.max(5, root.maxWindowSec - root.viewSpanSec)
+                        stepSize: 5
+                        value: to - root.rewindSec
+                        onMoved: root.rewindSec = Math.round(to - value)
+                    }
+
+                    Text {
+                        anchors.verticalCenter: parent.verticalCenter
+                        text: root.formatOffsetLabel(root.rewindSec)
+                        color: root.rewindSec > 0 ? colors.primary : colors.onSurfaceVariant
+                        font.pixelSize: 11
+                        horizontalAlignment: Text.AlignRight
+                        width: 44
+                    }
+                }
+            }
+        }
+
+        // Live 5m Traffic Chart.
         Rectangle {
             width: parent.width
             radius: 24
             color: rgbaWithOpacity(colors.surfaceContainer, root.surfaceOpacity)
-            implicitHeight: 220
+            implicitHeight: 236
 
             Column {
                 anchors.fill: parent
@@ -162,7 +400,7 @@ Flickable {
                     }
                     Text {
                         id: peakTxt
-                        text: (strings.stats_window || "15 мин") + " · " + (stats.peakText || "0 B/s")
+                        text: (strings.stats_window || "5 мин") + " · " + (stats.peakText || "0 B/s")
                         color: colors.onSurfaceVariant
                         font.pixelSize: 12
                     }
@@ -192,69 +430,45 @@ Flickable {
                     onWidthChanged: requestPaint()
                     onPaint: {
                         var ctx = getContext("2d")
-                        ctx.clearRect(0, 0, width, height)
                         var samples = root.stats.samples || []
-                        if (samples.length < 2) {
-                            ctx.fillStyle = colors.onSurfaceVariant.toString()
-                            ctx.font = "12px " + (chumpy.activeFontFamily || "Inter")
-                            ctx.textAlign = "center"
-                            ctx.fillText(strings.stats_waiting || "Ждём данных…", width / 2, height / 2)
-                            return
-                        }
                         var maxBps = 1024
                         for (var i = 0; i < samples.length; i++) {
                             var m = Math.max(samples[i].rx, samples[i].tx)
                             if (m > maxBps) maxBps = m
                         }
+                        root.paintAreaSeries(
+                            ctx, width, height, samples,
+                            "rx", maxBps, colors.primary.toString(), 0.22,
+                            "tx", colors.tertiary.toString()
+                        )
+                    }
+                }
 
-                        // Fill download area.
-                        var prim = Qt.color(colors.primary)
-                        ctx.fillStyle = Qt.rgba(prim.r, prim.g, prim.b, 0.22).toString()
-                        ctx.beginPath()
-                        ctx.moveTo(0, height)
-                        for (var j = 0; j < samples.length; j++) {
-                            var x = (j / (samples.length - 1)) * width
-                            var y = height - 6 - (samples[j].rx / maxBps) * (height - 14)
-                            ctx.lineTo(x, y)
-                        }
-                        ctx.lineTo(width, height)
-                        ctx.closePath()
-                        ctx.fill()
-
-                        // Stroke download line.
-                        ctx.strokeStyle = colors.primary.toString()
-                        ctx.lineWidth = 2.5
-                        ctx.beginPath()
-                        for (var k = 0; k < samples.length; k++) {
-                            var x2 = (k / (samples.length - 1)) * width
-                            var y2 = height - 6 - (samples[k].rx / maxBps) * (height - 14)
-                            if (k === 0) ctx.moveTo(x2, y2)
-                            else ctx.lineTo(x2, y2)
-                        }
-                        ctx.stroke()
-
-                        // Stroke upload line.
-                        ctx.strokeStyle = colors.tertiary.toString()
-                        ctx.lineWidth = 2.0
-                        ctx.beginPath()
-                        for (var u = 0; u < samples.length; u++) {
-                            var x3 = (u / (samples.length - 1)) * width
-                            var y3 = height - 6 - (samples[u].tx / maxBps) * (height - 14)
-                            if (u === 0) ctx.moveTo(x3, y3)
-                            else ctx.lineTo(x3, y3)
-                        }
-                        ctx.stroke()
+                Row {
+                    width: parent.width
+                    Text {
+                        text: root.formatOffsetLabel(root.rewindSec + root.viewSpanSec)
+                        color: colors.onSurfaceVariant
+                        font.pixelSize: 10
+                        width: parent.width / 2
+                    }
+                    Text {
+                        text: root.formatOffsetLabel(root.rewindSec)
+                        color: colors.onSurfaceVariant
+                        font.pixelSize: 10
+                        horizontalAlignment: Text.AlignRight
+                        width: parent.width / 2
                     }
                 }
             }
         }
 
-        // Packet loss 15m chart (area + line matching traffic diagram).
+        // Packet loss 5m chart (same time-scaled area+line diagram as traffic).
         Rectangle {
             width: parent.width
             radius: 24
             color: rgbaWithOpacity(colors.surfaceContainer, root.surfaceOpacity)
-            implicitHeight: 210
+            implicitHeight: 226
 
             Column {
                 anchors.fill: parent
@@ -272,7 +486,7 @@ Flickable {
                     }
                     Text {
                         id: lossPeakTxt
-                        text: (strings.stats_window || "15 мин") + " · " + (stats.peakLossText || "0%")
+                        text: (strings.stats_window || "5 мин") + " · " + (stats.peakLossText || "0%")
                         color: colors.onSurfaceVariant
                         font.pixelSize: 12
                     }
@@ -301,19 +515,7 @@ Flickable {
                     onWidthChanged: requestPaint()
                     onPaint: {
                         var ctx = getContext("2d")
-                        ctx.clearRect(0, 0, width, height)
                         var buckets = root.stats.losses || []
-                        if (buckets.length < 2) {
-                            ctx.fillStyle = colors.onSurfaceVariant.toString()
-                            ctx.font = "12px " + (chumpy.activeFontFamily || "Inter")
-                            ctx.textAlign = "center"
-                            var statusTxt = buckets.length === 1
-                                ? ((stats.curLossText || "0%") + " · " + (strings.stats_waiting || "Ждём данных…"))
-                                : (strings.stats_waiting || "Ждём данных…")
-                            ctx.fillText(statusTxt, width / 2, height / 2)
-                            return
-                        }
-
                         var maxPct = 20.0
                         var hasLoss = false
                         for (var i = 0; i < buckets.length; i++) {
@@ -321,36 +523,29 @@ Flickable {
                             if (pct > 0) hasLoss = true
                             if (pct > maxPct) maxPct = pct
                         }
-
-                        var baseClr = Qt.color(hasLoss ? colors.error : colors.primary)
                         var strokeHex = (hasLoss ? colors.error : colors.primary).toString()
+                        root.paintAreaSeries(
+                            ctx, width, height, buckets,
+                            "pct", maxPct, strokeHex, hasLoss ? 0.22 : 0.12,
+                            null, null
+                        )
+                    }
+                }
 
-                        // Fill area under loss curve.
-                        ctx.fillStyle = Qt.rgba(baseClr.r, baseClr.g, baseClr.b, hasLoss ? 0.22 : 0.12).toString()
-                        ctx.beginPath()
-                        ctx.moveTo(0, height)
-                        for (var j = 0; j < buckets.length; j++) {
-                            var p1 = Math.min(100, Math.max(0, buckets[j].pct || 0))
-                            var x1 = (j / (buckets.length - 1)) * width
-                            var y1 = height - 6 - (p1 / maxPct) * (height - 14)
-                            ctx.lineTo(x1, y1)
-                        }
-                        ctx.lineTo(width, height)
-                        ctx.closePath()
-                        ctx.fill()
-
-                        // Stroke loss line.
-                        ctx.strokeStyle = strokeHex
-                        ctx.lineWidth = 2.5
-                        ctx.beginPath()
-                        for (var k = 0; k < buckets.length; k++) {
-                            var p2 = Math.min(100, Math.max(0, buckets[k].pct || 0))
-                            var x2 = (k / (buckets.length - 1)) * width
-                            var y2 = height - 6 - (p2 / maxPct) * (height - 14)
-                            if (k === 0) ctx.moveTo(x2, y2)
-                            else ctx.lineTo(x2, y2)
-                        }
-                        ctx.stroke()
+                Row {
+                    width: parent.width
+                    Text {
+                        text: root.formatOffsetLabel(root.rewindSec + root.viewSpanSec)
+                        color: colors.onSurfaceVariant
+                        font.pixelSize: 10
+                        width: parent.width / 2
+                    }
+                    Text {
+                        text: root.formatOffsetLabel(root.rewindSec)
+                        color: colors.onSurfaceVariant
+                        font.pixelSize: 10
+                        horizontalAlignment: Text.AlignRight
+                        width: parent.width / 2
                     }
                 }
             }

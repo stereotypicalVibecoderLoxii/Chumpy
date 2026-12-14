@@ -23,7 +23,7 @@ from .models import ConnectionSettings, Profile, ProfileType, TunnelMode, Tunnel
 from .storage import ChumpyStorage
 from .subscription_service import download_file
 from .wayland import runtime_socket_dir, send_notification
-from .xray_config import TUN_DNS_PEER_V4, build_full_config
+from .xray_config import TUN_DNS_PEER_V4, ZAPRET_FWMARK, build_full_config
 from .xray_stats import StatsTracker
 
 
@@ -248,6 +248,9 @@ class TunnelController:
 
                 dns_hosts = _resolve_outbound_hosts(members or [target]) if needs_tun else None
                 direct_dns = _discover_physical_dns() if needs_tun else None
+                effective_zapret = bool(conn.zapret_compat or conn.game_optimization)
+                can_mark = needs_tun or os.geteuid() == 0
+                zapret_mark = ZAPRET_FWMARK if (effective_zapret and can_mark) else 0
 
                 raw_cfg = build_full_config(
                     target,
@@ -258,6 +261,7 @@ class TunnelController:
                     http_port=http_port,
                     dns_hosts=dns_hosts,
                     direct_dns_servers=direct_dns,
+                    zapret_mark=zapret_mark,
                 )
 
                 allow_fallback = conn.routing_mode.name == "GLOBAL" and bool(target.routing_rules.strip())
@@ -289,6 +293,7 @@ class TunnelController:
                             "api_port": api_port,
                             "tun_name": conn.tun_name,
                             "dns_servers": [TUN_DNS_PEER_V4],
+                            "zapret_compat": effective_zapret,
                         },
                         timeout=12.0,
                     )

@@ -11,7 +11,7 @@ from pathlib import Path
 
 from .models import LossBucket, TrafficSample
 
-WINDOW_MS = 15 * 60 * 1000
+WINDOW_MS = 5 * 60 * 1000
 BUCKET_MS = 5 * 1000
 
 
@@ -124,9 +124,9 @@ class StatsTracker:
             self.last_tx_bps = tx_bps
             bucket_ts = (now // BUCKET_MS) * BUCKET_MS + BUCKET_MS // 2
             entry = self._traffic_buckets.setdefault(bucket_ts, [0.0, 0.0, 0.0])
-            entry[0] += rx_bps
-            entry[1] += tx_bps
-            entry[2] += 1.0
+            entry[0] += rx_delta
+            entry[1] += tx_delta
+            entry[2] += elapsed_s
             self._prune(now)
             return rx_delta, tx_delta
 
@@ -152,8 +152,8 @@ class StatsTracker:
             return [
                 TrafficSample(
                     timestamp_ms=ts,
-                    rx_bps=vals[0] / max(1.0, vals[2]),
-                    tx_bps=vals[1] / max(1.0, vals[2]),
+                    rx_bps=vals[0] / max(0.5, vals[2]),
+                    tx_bps=vals[1] / max(0.5, vals[2]),
                 )
                 for ts, vals in sorted(self._traffic_buckets.items())
             ]

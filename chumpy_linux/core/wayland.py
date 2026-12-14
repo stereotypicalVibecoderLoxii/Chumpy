@@ -118,3 +118,69 @@ def generate_qr_png(payload: str, out_path: Path) -> Path:
     out_path.parent.mkdir(parents=True, exist_ok=True)
     img.save(str(out_path))
     return out_path
+
+
+def autostart_desktop_path(config_dir: Path | None = None) -> Path:
+    base = config_dir or Path(os.environ.get("XDG_CONFIG_HOME") or (Path.home() / ".config")) / "autostart"
+    return base / "dev.chumpy.Client.desktop"
+
+
+def is_autostart_enabled(config_dir: Path | None = None) -> bool:
+    return autostart_desktop_path(config_dir).is_file()
+
+
+def set_autostart_enabled(
+    enabled: bool,
+    *,
+    minimized: bool = True,
+    root_dir: Path | None = None,
+    config_dir: Path | None = None,
+) -> bool:
+    """Create or remove XDG autostart desktop entry for Chumpy."""
+    path = autostart_desktop_path(config_dir)
+    if not enabled:
+        path.unlink(missing_ok=True)
+        return False
+
+    repo_root = (root_dir or Path(__file__).resolve().parent.parent.parent).resolve()
+    installed_bin = Path.home() / ".local" / "bin" / "chumpy"
+    exec_bin = str(installed_bin if installed_bin.exists() else (repo_root / "chumpy"))
+    exec_line = f'"{exec_bin}" --minimized' if minimized else f'"{exec_bin}"'
+    icon_line = str(repo_root / "assets" / "icon.svg")
+
+    content = "\n".join(
+        [
+            "[Desktop Entry]",
+            "Type=Application",
+            "Name=Chumpy",
+            "GenericName=VPN Client",
+            "Comment=Material 3 Expressive Xray client for Linux & Wayland",
+            f"Exec={exec_line}",
+            f"Icon={icon_line}",
+            "Terminal=false",
+            "Categories=Network;Security;",
+            "StartupWMClass=dev.chumpy.Client",
+            "X-GNOME-Autostart-enabled=true",
+            "",
+        ]
+    )
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(content, encoding="utf-8")
+    return True
+
+
+def detect_zapret_running() -> bool:
+    """Return True if a local zapret packet-desync daemon (nfqws/tpws) is running."""
+    proc_root = Path("/proc")
+    if proc_root.is_dir():
+        for entry in proc_root.iterdir():
+            if not entry.name.isdigit():
+                continue
+            try:
+                comm = (entry / "comm").read_text(encoding="utf-8", errors="ignore").strip()
+            except OSError:
+                continue
+            if comm in ("nfqws", "tpws"):
+                return True
+        return False
+    return False

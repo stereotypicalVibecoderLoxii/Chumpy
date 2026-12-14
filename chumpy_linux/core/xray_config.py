@@ -32,8 +32,39 @@ TUN_DNS_PEER_V4 = "172.19.0.2"
 BALANCER_TAG = "balancer"
 USER_LEVEL = 8
 OBSERVATORY_PROBE_INTERVAL = "1m"
+ZAPRET_FWMARK = 0x40000000
 
 OBSERVING_STRATEGIES = frozenset({"leastping", "leastload"})
+
+# Game launchers, store CDNs, voice (Discord) & common game UDP ports routed directly (Bypass + Zapret).
+GAME_DOMAINS: tuple[str, ...] = (
+    "domain:steampowered.com",
+    "domain:steamcommunity.com",
+    "domain:steamcontent.com",
+    "domain:steamstatic.com",
+    "domain:valve.net",
+    "domain:discord.com",
+    "domain:discord.gg",
+    "domain:discordapp.com",
+    "domain:discord.media",
+    "domain:discordapp.net",
+    "domain:epicgames.com",
+    "domain:riotgames.com",
+    "domain:leagueoflegends.com",
+    "domain:valorant.com",
+    "domain:battlenet.com",
+    "domain:blizzard.com",
+    "domain:ea.com",
+    "domain:ubisoft.com",
+    "domain:roblox.com",
+    "domain:minecraft.net",
+    "domain:mojang.com",
+    "domain:faceit.com",
+    "domain:wargaming.net",
+    "domain:lesta.ru",
+    "domain:gaijin.net",
+)
+GAME_UDP_PORTS = "3074,3478-3497,5000-5500,7000-9000,19294-19344,27000-27200,30000-35000,50000-50100"
 
 
 def _compute_routed_ip_blocks() -> tuple[str, ...]:
@@ -83,7 +114,7 @@ def protocol_name(ptype: ProfileType) -> str:
     return mapping[ptype]
 
 
-def build_outbound(profile: Profile, tag: str = PROXY_TAG) -> dict:
+def build_outbound(profile: Profile, tag: str = PROXY_TAG, fwmark: int = 0) -> dict:
     """Build one Xray outbound dictionary in flat Xray-core settings dialect."""
     ob: dict = {
         "tag": tag,
@@ -92,6 +123,12 @@ def build_outbound(profile: Profile, tag: str = PROXY_TAG) -> dict:
     }
     if profile.type != ProfileType.WIREGUARD:
         stream = _stream_settings(profile)
+        if fwmark > 0:
+            if stream is None:
+                stream = {"network": "tcp"}
+            sockopt = dict(stream.get("sockopt") or {})
+            sockopt["mark"] = fwmark
+            stream["sockopt"] = sockopt
         if stream is not None:
             ob["streamSettings"] = stream
     ob["mux"] = {"enabled": False}
@@ -479,6 +516,7 @@ def build_full_config(
     http_port: int | None = None,
     dns_hosts: dict[str, list[str]] | None = None,
     direct_dns_servers: list[str] | None = None,
+    zapret_mark: int = 0,
 ) -> str:
     """Build complete Xray JSON config for TUN, PROXY, or MIXED mode."""
     members = members or []
@@ -554,9 +592,9 @@ def build_full_config(
     outbounds: list[dict] = []
     if balancer_members:
         for idx, member in enumerate(balancer_members):
-            outbounds.append(build_outbound(member, _member_tag(idx)))
+            outbounds.append(build_outbound(member, _member_tag(idx), fwmark=zapret_mark))
     else:
-        outbounds.append(build_outbound(profile, PROXY_TAG))
+        outbounds.append(build_outbound(profile, PROXY_TAG, fwmark=zapret_mark))
 
     outbounds.append(
         {
@@ -585,6 +623,7 @@ def build_full_config(
         custom=settings.custom_routing,
         has_api=api_port > 0,
         needs_tun=needs_tun,
+        game_optimization=settings.game_optimization,
     )
 
     dns_block = (
@@ -641,6 +680,7 @@ def _build_routing(
     custom: CustomRouting,
     has_api: bool,
     needs_tun: bool = False,
+    game_optimization: bool = False,
 ) -> dict:
     routing: dict = {"domainStrategy": "AsIs"}
     if balanced:
@@ -666,6 +706,20 @@ def _build_routing(
             proxy_dns_rule["outboundTag"] = PROXY_TAG
         rules.append(proxy_dns_rule)
 
+    def _append_game_rules() -> None:
+        if not game_optimization:
+            return
+        # Split-tunnel game services & voice UDP directly so they bypass VPN and can use Zapret.
+        rules.append({"type": "field", "domain": list(GAME_DOMAINS), "outboundTag": DIRECT_TAG})
+        rules.append(
+            {
+                "type": "field",
+                "network": "udp",
+                "port": GAME_UDP_PORTS,
+                "outboundTag": DIRECT_TAG,
+            }
+        )
+
     if custom.enabled:
         for stage in custom.stage_order:
             entries = (
@@ -684,6 +738,7 @@ def _build_routing(
             )
             balancer = BALANCER_TAG if (balanced and stage == CustomRouteStage.PROXY) else None
             rules.extend(_custom_route_rules(entries, outbound, balancer))
+        _append_game_rules()
         catch: dict = {"type": "field", "network": "tcp,udp"}
         if balanced:
             catch["balancerTag"] = BALANCER_TAG
@@ -691,6 +746,7 @@ def _build_routing(
             catch["outboundTag"] = PROXY_TAG
         rules.append(catch)
     else:
+        _append_game_rules()
         effective = (
             RoutingMode.DISABLED
             if mode == RoutingMode.GLOBAL and not profile_rules.strip()

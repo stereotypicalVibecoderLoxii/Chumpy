@@ -284,3 +284,141 @@ def test_tun_filters_loopback_dns_and_bracketed_ipv6():
     )
 
 
+def test_zapret_mark_and_game_optimization_config(tmp_path):
+    from chumpy_linux.core.xray_config import GAME_DOMAINS, GAME_UDP_PORTS, ZAPRET_FWMARK
+
+    xray_bin = Path(__file__).resolve().parent.parent / "bin" / "xray"
+    assets_geo = Path(__file__).resolve().parent.parent / "assets" / "geo"
+    p = Profile(
+        id="p-zap",
+        type=ProfileType.VLESS,
+        remarks="ZapretTest",
+        server="198.51.100.1",
+        server_port=443,
+        password="11111111-1111-1111-1111-111111111111",
+        method="none",
+        network="tcp",
+        security="tls",
+    ).with_link_key()
+
+    cfg = json.loads(
+        build_full_config(
+            p,
+            ConnectionSettings(
+                tunnel_mode=TunnelMode.TUN,
+                routing_mode=RoutingMode.DISABLED,
+                zapret_compat=True,
+                game_optimization=True,
+            ),
+            api_port=18080,
+            zapret_mark=ZAPRET_FWMARK,
+        )
+    )
+    proxy_ob = next(ob for ob in cfg["outbounds"] if ob["tag"] == "proxy")
+    direct_ob = next(ob for ob in cfg["outbounds"] if ob["tag"] == "direct")
+    assert proxy_ob["streamSettings"]["sockopt"]["mark"] == 0x40000000
+    assert "mark" not in direct_ob["streamSettings"]["sockopt"]
+
+    rules = cfg["routing"]["rules"]
+    assert any(r.get("domain") == list(GAME_DOMAINS) and r.get("outboundTag") == "direct" for r in rules)
+    assert any(
+        r.get("network") == "udp" and r.get("port") == GAME_UDP_PORTS and r.get("outboundTag") == "direct"
+        for r in rules
+    )
+
+    if xray_bin.is_file():
+        import subprocess
+
+        cfg_file = tmp_path / "zapret-game.json"
+        cfg_file.write_text(json.dumps(cfg), encoding="utf-8")
+        res = subprocess.run(
+            [str(xray_bin), "run", "-test", "-c", str(cfg_file)],
+            env={"XRAY_LOCATION_ASSET": str(assets_geo)},
+            capture_output=True,
+            text=True,
+        )
+        assert res.returncode == 0, res.stderr
+
+
+def test_daemon_zapret_nft_bypass_and_cleanup(monkeypatch):
+    from chumpy_linux.core.daemon import TunSessionRunner
+
+    calls: list[tuple[list[str], str | None]] = []
+
+    class _Res:
+        returncode = 0
+        stderr = ""
+
+    def fake_which(name: str):
+        return "/usr/bin/nft" if name == "nft" else None
+
+    def fake_run(cmd, input=None, **kwargs):
+        calls.append((list(cmd), input))
+        return _Res()
+
+    monkeypatch.setattr("chumpy_linux.core.daemon.shutil.which", fake_which)
+    monkeypatch.setattr("chumpy_linux.core.daemon.subprocess.run", fake_run)
+
+    runner = TunSessionRunner()
+    runner._apply_zapret_bypass("chumpy0")
+    assert runner._zapret_nft_applied is True
+    assert any(cmd == ["/usr/bin/nft", "-f", "-"] and "chumpy_zapret" in (inp or "") for cmd, inp in calls)
+
+    runner._clear_zapret_bypass()
+    assert runner._zapret_nft_applied is False
+    assert any(cmd == ["/usr/bin/nft", "delete", "table", "inet", "chumpy_zapret"] for cmd, _ in calls)
+
+    # Also verify iptables fallback when nft fails.
+    calls.clear()
+
+    def fake_which_both(name: str):
+        return f"/usr/bin/{name}" if name in ("nft", "iptables") else None
+
+    def fake_run_nft_fails(cmd, input=None, **kwargs):
+        calls.append((list(cmd), input))
+        r = _Res()
+        r.returncode = 1 if cmd[0].endswith("nft") else 0
+        return r
+
+    monkeypatch.setattr("chumpy_linux.core.daemon.shutil.which", fake_which_both)
+    monkeypatch.setattr("chumpy_linux.core.daemon.subprocess.run", fake_run_nft_fails)
+    runner._apply_zapret_bypass("chumpy0")
+    assert runner._zapret_nft_applied is False
+    assert ("/usr/bin/iptables", "chumpy0") in runner._zapret_ipt_rules
+    runner._clear_zapret_bypass()
+    assert not runner._zapret_ipt_rules
+
+
+def test_custom_block_precedes_game_optimization():
+    from chumpy_linux.core.models import CustomRouting
+
+    p = Profile(
+        id="p-custom-game",
+        type=ProfileType.VLESS,
+        remarks="GameCustom",
+        server="198.51.100.1",
+        server_port=443,
+        password="11111111-1111-1111-1111-111111111111",
+        method="none",
+        network="tcp",
+        security="tls",
+    ).with_link_key()
+
+    cfg = json.loads(
+        build_full_config(
+            p,
+            ConnectionSettings(
+                tunnel_mode=TunnelMode.TUN,
+                game_optimization=True,
+                custom_routing=CustomRouting(enabled=True, blocked=("domain:steampowered.com",)),
+            ),
+            api_port=18080,
+        )
+    )
+    rules = cfg["routing"]["rules"]
+    block_idx = next(i for i, r in enumerate(rules) if r.get("outboundTag") == "block")
+    game_idx = next(i for i, r in enumerate(rules) if r.get("outboundTag") == "direct" and "domain:steampowered.com" in (r.get("domain") or []))
+    assert block_idx < game_idx
+
+
+

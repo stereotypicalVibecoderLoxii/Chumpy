@@ -240,3 +240,26 @@ def test_measure_profiles_batch_isolates_invalid_profile(tmp_path):
         srv.server_close()
 
 
+def test_stats_tracker_prunes_to_5_minute_window():
+    from chumpy_linux.core.xray_stats import WINDOW_MS
+
+    assert WINDOW_MS == 5 * 60 * 1000
+    tracker = StatsTracker()
+    t0 = 1_700_000_000_000
+    tracker.reset_for_connect(t0)
+    tracker.ingest_cumulative(5_000, 1_000, t0 + 5_000)
+    tracker.record_probe(True, t0 + 5_000)
+    assert len(tracker.traffic_samples()) == 1
+    assert len(tracker.loss_buckets()) == 1
+
+    # Advance past 5m window: old samples are evicted to keep memory minimal.
+    tracker.ingest_cumulative(10_000, 2_000, t0 + WINDOW_MS + 10_000)
+    tracker.record_probe(True, t0 + WINDOW_MS + 10_000)
+    samples = tracker.traffic_samples()
+    losses = tracker.loss_buckets()
+    assert len(samples) == 1
+    assert samples[0].timestamp_ms > t0 + WINDOW_MS
+    assert len(losses) == 1
+
+
+

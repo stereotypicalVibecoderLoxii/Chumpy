@@ -76,11 +76,28 @@ def test_settings_and_daily_traffic_roundtrip(tmp_path):
     assert store.load_ui_settings().language == "en"
     assert store.load_ui_settings().mask_addresses is True
 
-    conn = ConnectionSettings(tunnel_mode=TunnelMode.MIXED, local_socks_port=11808)
+    conn = ConnectionSettings(
+        tunnel_mode=TunnelMode.MIXED,
+        local_socks_port=11808,
+        zapret_compat=True,
+        game_optimization=True,
+    )
     store.save_connection_settings(conn)
     loaded = store.load_connection_settings()
     assert loaded.tunnel_mode == TunnelMode.MIXED
     assert loaded.local_socks_port == 11808
+    assert loaded.zapret_compat is True
+    assert loaded.game_optimization is True
+
+    from chumpy_linux.core.wayland import autostart_desktop_path, is_autostart_enabled, set_autostart_enabled
+
+    auto_dir = tmp_path / "autostart"
+    assert is_autostart_enabled(auto_dir) is False
+    assert set_autostart_enabled(True, minimized=True, config_dir=auto_dir) is True
+    assert is_autostart_enabled(auto_dir) is True
+    assert "--minimized" in autostart_desktop_path(auto_dir).read_text(encoding="utf-8")
+    assert set_autostart_enabled(False, config_dir=auto_dir) is False
+    assert is_autostart_enabled(auto_dir) is False
 
     days = store.record_daily_traffic(rx_delta=1000, tx_delta=250)
     assert len(days) == 7

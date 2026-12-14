@@ -63,6 +63,8 @@ class TunSessionRunner:
         self._api_port: int = 0
         self._tun_name: str | None = None
         self._dns_applied = False
+        self._zapret_nft_applied = False
+        self._zapret_ipt_rules: set[tuple[str, str]] = set()
         self._session_seq = 0
         self.logs = LogRing()
         self.last_error: str | None = None
@@ -79,6 +81,7 @@ class TunSessionRunner:
         api_port: int = 0,
         tun_name: str | None = None,
         dns_servers: list[str] | None = None,
+        zapret_compat: bool = False,
     ) -> None:
         self.stop()
         if tun_name and not _TUN_NAME_RE.fullmatch(tun_name):
@@ -141,6 +144,8 @@ class TunSessionRunner:
         with self._lock:
             if self._session_seq != seq:
                 return
+        if tun_name and zapret_compat:
+            self._apply_zapret_bypass(tun_name, seq=seq)
         if tun_name and validated_dns:
             self._apply_dns(tun_name, validated_dns, seq=seq)
 
@@ -206,6 +211,101 @@ class TunSessionRunner:
                 pass
         self._dns_applied = False
 
+    def _apply_zapret_bypass(self, tun_name: str, seq: int | None = None) -> None:
+        """Mark packets routed into the TUN device with Zapret fwmark 0x40000000 so nfqws ignores VPN traffic."""
+        if not _TUN_NAME_RE.fullmatch(tun_name):
+            return
+        with self._lock:
+            if seq is not None and self._session_seq != seq:
+                return
+            self._clear_zapret_bypass()
+            nft = shutil.which("nft")
+            if nft:
+                for expr in (
+                    f'oifname "{tun_name}" meta mark set meta mark | 0x40000000',
+                    f'oifname "{tun_name}" meta mark == 0 meta mark set 0x40000000',
+                ):
+                    script = (
+                        "table inet chumpy_zapret {\n"
+                        "    chain post {\n"
+                        "        type filter hook postrouting priority -160; policy accept;\n"
+                        f"        {expr}\n"
+                        "    }\n"
+                        "}\n"
+                    )
+                    try:
+                        res = subprocess.run(
+                            [nft, "-f", "-"],
+                            input=script,
+                            text=True,
+                            capture_output=True,
+                            timeout=3.0,
+                        )
+                        if res.returncode == 0:
+                            self._zapret_nft_applied = True
+                            return
+                    except Exception:
+                        pass
+
+            # Fallback to iptables/ip6tables mangle table if nft is unavailable or failed.
+            for bin_name in ("iptables", "ip6tables"):
+                cmd = shutil.which(bin_name)
+                if not cmd:
+                    continue
+                try:
+                    res = subprocess.run(
+                        [cmd, "-t", "mangle", "-I", "POSTROUTING", "1", "-o", tun_name, "-j", "MARK", "--or-mark", "0x40000000"],
+                        capture_output=True,
+                        timeout=3.0,
+                    )
+                    if res.returncode == 0:
+                        self._zapret_ipt_rules.add((cmd, tun_name))
+                except Exception:
+                    pass
+
+            if not self._zapret_ipt_rules:
+                self.logs.append("[chumpyd] Zapret TUN bypass rule could not be installed (neither nft nor iptables succeeded)")
+
+    def _clear_zapret_bypass(self) -> None:
+        with self._lock:
+            nft = shutil.which("nft")
+            if nft and self._zapret_nft_applied:
+                try:
+                    res = subprocess.run(
+                        [nft, "delete", "table", "inet", "chumpy_zapret"],
+                        capture_output=True,
+                        text=True,
+                        timeout=2.0,
+                    )
+                    err = (res.stderr or "").lower()
+                    if res.returncode == 0 or "no such file" in err or "does not exist" in err:
+                        self._zapret_nft_applied = False
+                except Exception:
+                    pass
+            elif not nft:
+                self._zapret_nft_applied = False
+
+            for cmd, iface in list(self._zapret_ipt_rules):
+                cleared = False
+                for _ in range(4):
+                    try:
+                        res = subprocess.run(
+                            [cmd, "-t", "mangle", "-D", "POSTROUTING", "-o", iface, "-j", "MARK", "--or-mark", "0x40000000"],
+                            capture_output=True,
+                            text=True,
+                            timeout=2.0,
+                        )
+                        err = (res.stderr or "").lower()
+                        if res.returncode != 0:
+                            if "does not exist" in err or "no chain/target/match" in err or "bad rule" in err or not cleared:
+                                cleared = True
+                            break
+                        cleared = True
+                    except Exception:
+                        break
+                if cleared:
+                    self._zapret_ipt_rules.discard((cmd, iface))
+
     def stats(self) -> tuple[int, int] | None:
         with self._lock:
             if not self.is_running() or self._xray_bin is None or self._api_port <= 0:
@@ -218,6 +318,7 @@ class TunSessionRunner:
         with self._lock:
             self._session_seq += 1
             self._revert_dns()
+            self._clear_zapret_bypass()
             proc = self._proc
             self._proc = None
             if proc is not None and proc.poll() is None:
@@ -234,6 +335,13 @@ class TunSessionRunner:
 
 def serve_daemon(socket_path: Path, uid: int | None = None, oneshot: bool = False) -> int:
     runner = TunSessionRunner()
+    # Clean up any leftover Zapret bypass table from an abrupt SIGKILL daemon restart.
+    nft = shutil.which("nft")
+    if nft:
+        try:
+            subprocess.run([nft, "delete", "table", "inet", "chumpy_zapret"], capture_output=True, timeout=2.0)
+        except Exception:
+            pass
     socket_path.parent.mkdir(parents=True, exist_ok=True)
     if socket_path.is_symlink() or socket_path.exists():
         socket_path.unlink(missing_ok=True)
@@ -291,6 +399,7 @@ def serve_daemon(socket_path: Path, uid: int | None = None, oneshot: bool = Fals
                     api_port=int(req.get("api_port", 0)),
                     tun_name=req.get("tun_name"),
                     dns_servers=req.get("dns_servers"),
+                    zapret_compat=bool(req.get("zapret_compat", False)),
                 )
                 resp = {"ok": True}
             elif cmd == "stop":

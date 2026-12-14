@@ -656,12 +656,21 @@ Flickable {
                 }
 
                 ToggleCardRow {
-                    isFirst: false; isLast: true
+                    isFirst: false; isLast: false
                     iconName: "ic_bottom_navigation"
                     titleText: strings.settings_start_minimized || "Запускать свёрнутым"
                     hintText: strings.settings_start_minimized_hint || ""
                     checked: ui.startMinimized === true
                     onToggled: function(v) { chumpy.updateUiSetting("startMinimized", v) }
+                }
+
+                ToggleCardRow {
+                    isFirst: false; isLast: true
+                    iconName: "ic_power"
+                    titleText: strings.settings_autostart || "Автозапуск с системой"
+                    hintText: strings.settings_autostart_hint || ""
+                    checked: ui.autostartEnabled === true
+                    onToggled: function(v) { chumpy.updateUiSetting("autostartEnabled", v) }
                 }
             }
         }
@@ -810,6 +819,30 @@ Flickable {
                     hintText: strings.connection_auto_reconnect_hint || ""
                     checked: conn.autoReconnect === true
                     onToggled: function(v) { chumpy.updateConnSetting("autoReconnect", v) }
+                }
+            }
+
+            // Group 1b: Zapret DPI-bypass compatibility & Game split-tunneling.
+            Column {
+                width: parent.width
+                spacing: 2
+
+                ToggleCardRow {
+                    isFirst: true; isLast: false
+                    iconName: "ic_tune"
+                    titleText: strings.connection_zapret_compat || "Совместимость с Zapret"
+                    hintText: (strings.connection_zapret_compat_hint || "") + " · " + (conn.zapretRunning ? (strings.connection_zapret_active || "nfqws активен") : (strings.connection_zapret_inactive || "nfqws не найден"))
+                    checked: conn.zapretCompat === true
+                    onToggled: function(v) { chumpy.updateConnSetting("zapretCompat", v) }
+                }
+
+                ToggleCardRow {
+                    isFirst: false; isLast: true
+                    iconName: "ic_speed_normal"
+                    titleText: strings.connection_game_opt || "Оптимизация игр (Direct + Zapret)"
+                    hintText: strings.connection_game_opt_hint || ""
+                    checked: conn.gameOptimization === true
+                    onToggled: function(v) { chumpy.updateConnSetting("gameOptimization", v) }
                 }
             }
 

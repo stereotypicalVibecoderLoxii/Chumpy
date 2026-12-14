@@ -50,12 +50,16 @@ from chumpy_linux.core.subscription_service import (
 )
 from chumpy_linux.core.latency import measure_profiles_batch
 from chumpy_linux.core.daemon import resolve_xray_binary
+from chumpy_linux.core.xray_stats import BUCKET_MS, WINDOW_MS
 from chumpy_linux.core.wayland import (
     copy_to_clipboard,
     decode_qr_from_image,
+    detect_zapret_running,
     generate_qr_png,
+    is_autostart_enabled,
     read_clipboard,
     scan_qr_from_screen,
+    set_autostart_enabled,
 )
 from .flags import split_leading_flag_and_stickers
 from .i18n import STRINGS
@@ -124,6 +128,9 @@ class ChumpyBridge(QtCore.QObject):
         self._cached_logs = ""
         self._busy_error = ""
         self._rainbow_hue = 0.0
+        self._tick_count = 0
+        self._zapret_running = detect_zapret_running()
+        self._zapret_checking = False
         self._auto_refresh_attempted: set[str] = set()
         self._wallpaper_path: Path | None = self._find_wallpaper_file()
         self._wallpaper_hues: list[float] = extract_wallpaper_hues(self._wallpaper_path)
@@ -179,6 +186,26 @@ class ChumpyBridge(QtCore.QObject):
         self.dataChanged.emit()
 
     def _on_tick(self) -> None:
+        self._tick_count += 1
+        if self._tick_count % 5 == 0 and not self._zapret_checking:
+            self._zapret_checking = True
+
+            def _check_zapret() -> None:
+                try:
+                    running = detect_zapret_running()
+                except Exception:
+                    running = False
+
+                def _finish() -> None:
+                    self._zapret_checking = False
+                    if running != self._zapret_running:
+                        self._zapret_running = running
+                        self.settingsChanged.emit()
+
+                self._post_to_main(_finish)
+
+            threading.Thread(target=_check_zapret, daemon=True).start()
+
         if self.controller.state == TunnelState.UP:
             if self._logs_open:
                 self.refreshCoreLogs()
@@ -668,6 +695,10 @@ class ChumpyBridge(QtCore.QObject):
             "weekTotalText": format_bytes(week_total),
             "samples": samples,
             "losses": losses,
+            "windowMs": WINDOW_MS,
+            "bucketMs": BUCKET_MS,
+            "nowMs": int(time.time() * 1000),
+            "frozenAtMs": self.controller.stats.frozen_at_ms or 0,
             "peakText": f"{format_bytes(int(peak_bps))}/s",
             "rxSpeedText": f"{format_bytes(int(cur_rx))}/s",
             "txSpeedText": f"{format_bytes(int(cur_tx))}/s",
@@ -795,6 +826,7 @@ class ChumpyBridge(QtCore.QObject):
             "happSendHwid": u.happ_send_hwid,
             "showTrayIcon": u.show_tray_icon,
             "startMinimized": u.start_minimized,
+            "autostartEnabled": is_autostart_enabled(),
         }
 
     @QtCore.Property("QVariantMap", notify=settingsChanged)
@@ -813,6 +845,9 @@ class ChumpyBridge(QtCore.QObject):
             "delayTestUrl": c.delay_test_url,
             "autoReconnect": c.auto_reconnect,
             "bypassLan": c.bypass_lan,
+            "zapretCompat": c.zapret_compat,
+            "gameOptimization": c.game_optimization,
+            "zapretRunning": self._zapret_running,
             "randomLocalPort": c.random_local_port,
             "localSocksPort": c.local_socks_port,
             "localHttpPort": c.local_http_port,
@@ -1267,6 +1302,10 @@ class ChumpyBridge(QtCore.QObject):
 
     @QtCore.Slot(str, "QVariant")
     def updateUiSetting(self, key: str, value) -> None:
+        if key == "autostartEnabled":
+            set_autostart_enabled(bool(value), minimized=self._ui.start_minimized)
+            self.settingsChanged.emit()
+            return
         u = self._ui
         mapping = {
             "language": lambda v: replace(u, language=str(v)),
@@ -1314,6 +1353,8 @@ class ChumpyBridge(QtCore.QObject):
         except (ValueError, TypeError):
             return
         self.storage.save_ui_settings(self._ui)
+        if key == "startMinimized" and is_autostart_enabled():
+            set_autostart_enabled(True, minimized=self._ui.start_minimized)
         if self._ui.accent == Accent.RAINBOW and not self._rainbow_timer.isActive():
             self._rainbow_timer.start()
         elif self._ui.accent != Accent.RAINBOW and self._rainbow_timer.isActive():
@@ -1357,6 +1398,10 @@ class ChumpyBridge(QtCore.QObject):
                 )
             elif key == "bypassLan":
                 self._conn = replace(c, bypass_lan=bool(value))
+            elif key == "zapretCompat":
+                self._conn = replace(c, zapret_compat=bool(value))
+            elif key == "gameOptimization":
+                self._conn = replace(c, game_optimization=bool(value))
             elif key == "autoReconnect":
                 self._conn = replace(c, auto_reconnect=bool(value))
             elif key == "randomLocalPort":

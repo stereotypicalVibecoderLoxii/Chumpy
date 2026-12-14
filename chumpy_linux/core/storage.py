@@ -704,6 +704,8 @@ class ChumpyStorage:
                 ),
                 auto_reconnect=bool(raw.get("auto_reconnect", False)),
                 bypass_lan=bool(raw.get("bypass_lan", True)),
+                zapret_compat=bool(raw.get("zapret_compat", False)),
+                game_optimization=bool(raw.get("game_optimization", False)),
                 random_local_port=bool(raw.get("random_local_port", False)),
                 local_socks_port=socks_port,
                 local_http_port=http_port,

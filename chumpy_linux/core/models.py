@@ -416,6 +416,8 @@ class ConnectionSettings:
     delay_test_url: str = "https://www.gstatic.com/generate_204"
     auto_reconnect: bool = False
     bypass_lan: bool = True
+    zapret_compat: bool = False
+    game_optimization: bool = False
     random_local_port: bool = False
     local_socks_port: int = 10808
     local_http_port: int = 10809

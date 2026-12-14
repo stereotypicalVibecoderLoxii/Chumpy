@@ -2,7 +2,7 @@
 
 # Chumpy for Linux & Wayland
 
-Порт [ChumpyXRAY/Chumpy](https://github.com/ChumpyXRAY/Chumpy) на Linux (Qt 6 / QML + Xray-core), адаптированный под **Wayland**, **Hyprland** и тайлинговые оконные менеджеры.
+Расширенный и доработанный Linux-порт (не «ванильный» перенос 1-в-1, а адаптированная под десктоп сборка с дополнительными улучшениями) на базе [ChumpyXRAY/Chumpy](https://github.com/ChumpyXRAY/Chumpy) (Qt 6 / QML + Xray-core) для **Wayland**, **Hyprland** и тайлинговых оконных менеджеров.
 
 > [!WARNING]
 > **Внимание / Отказ от ответственности (AS IS):**
@@ -17,12 +17,18 @@
 - **Протоколы и подписки:** `VLESS` (Reality, Vision, XHTTP/SplitHTTP), `VMess`, `Trojan`, `Shadowsocks`, `Hysteria2` (`salamander`, `udphop`, `brutal`), `WireGuard`, `SOCKS`, `HTTP`, балансировщики (`random`, `roundrobin`, `leastping`, `leastload`), Clash YAML, Xray JSON, Sing-box JSON, заголовки `profile-title`, `subscription-userinfo`, `profile-logo`, `announce`, `routing`, спуфер Happ/INCY.
 - **UI в стиле Material 3 Expressive:**
   - Адаптивная **двухпанельная раскладка** на широких тайлах (`>= 720px`) и одноколоночный/компактный режим для узких сплитов;
-  - Анимация подключения `WavyConnectBar`, морфинг выбранного сервера в вращающийся 9-гранный `CookieBackdrop`, плавающая панель `FloatingBottomBar` с размытием стекла, живые графики трафика и потерь за 15 минут, статистика за неделю, обои с извлечением палитры и ч/б режимом оффлайн, RU/EN.
+  - Анимация подключения `WavyConnectBar`, морфинг выбранного сервера в вращающийся 9-гранный `CookieBackdrop`, плавающая панель `FloatingBottomBar` с размытием стекла, живые графики трафика и потерь за 5 минут с отмоткой назад, статистика за неделю, обои с извлечением палитры и ч/б режимом оффлайн, RU/EN.
+- **Улучшения поверх ванильного клиента (Linux-плюшки):**
+  - **Совместимость с Zapret (`0x40000000`):** маркировка VPN-сокетов (`sockopt.mark`) и временное правило `nftables`/`iptables` для TUN-интерфейса `chumpy0`, чтобы локальный `nfqws` не ломал туннель, но продолжал работать для `Direct`-трафика.
+  - **Оптимизация игр (Direct + Zapret):** раздельное туннелирование игр и голосового трафика Discord (игровые UDP-порты + сервисы Steam/Discord/Riot/Epic и др.) напрямую в обход VPN, чтобы не поднимался пинг и не рвалась катка.
+  - **Автозапуск с системой (`~/.config/autostart`)**, улучшенный TUN/DNS стек для `systemd-resolved`, пакетный пинг с изоляцией сбойных узлов.
 - **Интеграция с Wayland / Hyprland / Quickshell:**
   - Нативный Wayland (`app_id = dev.chumpy.Client`), системный трей `StatusNotifierItem` с закреплёнными серверами, буфер обмена (`wl-copy`/`wl-paste`), импорт QR-кодов из файла или с экрана (`grim` + `zbarimg`), обработчик ссылок `chumpy://add/...`.
   - Утилита [`chumpyctl`](chumpyctl) с JSON-выводом для биндов Hyprland и виджетов Quickshell/Waybar.
 
 ## Быстрый старт
+
+Можно скачать готовый архив из раздела **[Releases](https://github.com/stereotypicalVibecoderLoxii/Chumpy/releases)** (или клонировать ветку `linux`), распаковать и запустить `./install.sh`:
 
 [`install.sh`](install.sh) проверяет, чего не хватает, и доставляет **только отсутствующие обязательные зависимости** (`pacman`, `apt`, `dnf`, `zypper` + при необходимости локальный `.venv --system-site-packages` для Python-модулей из [`pyproject.toml`](pyproject.toml), `qt6-wayland` под Wayland и `Xray-core` в `bin/xray`). Уже установленное не трогается и не переустанавливается.
 
@@ -50,3 +56,8 @@ chumpy                # запуск GUI
 - Готовые правила и бинды для Hyprland: [`integrations/hyprland-chumpy.conf`](integrations/hyprland-chumpy.conf)
 - Виджет для Quickshell: [`integrations/quickshell/ChumpyWidget.qml`](integrations/quickshell/ChumpyWidget.qml)
 - Чтобы TUN/Смешанный режим включался без окна пароля Polkit, можно установить systemd-сервис [`integrations/chumpyd.service`](integrations/chumpyd.service) (инструкция выводится в `./install.sh`).
+
+## Использованные проекты и благодарности
+- **[ChumpyXRAY/Chumpy](https://github.com/ChumpyXRAY/Chumpy)** — оригинальный Android-клиент и дизайн Material 3 Expressive (`MIT`).
+- **[XTLS/Xray-core](https://github.com/XTLS/Xray-core)** — сетевое ядро прокси и TUN.
+- **[Sergeydigl3/zapret-discord-youtube-linux](https://github.com/Sergeydigl3/zapret-discord-youtube-linux)** (и **[bol-van/zapret](https://github.com/bol-van/zapret)**) — схема `nftables`/`iptables` (`0x40000000`) и игровых/Discord правил для режима совместимости с Zapret и оптимизации игр.
