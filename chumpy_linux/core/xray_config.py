@@ -573,7 +573,7 @@ def build_full_config(
             "tag": DIRECT_TAG,
             "protocol": "freedom",
             "settings": {},
-            "streamSettings": {"sockopt": {"domainStrategy": "UseIP"}},
+            "streamSettings": {"sockopt": {"domainStrategy": "UseIPv4"}},
         }
     )
     use_marked_direct = bool(needs_tun and settings.direct_apps and direct_no_zapret_mark > 0)
@@ -585,7 +585,7 @@ def build_full_config(
                 "settings": {},
                 "streamSettings": {
                     "sockopt": {
-                        "domainStrategy": "UseIP",
+                        "domainStrategy": "UseIPv4",
                         "mark": direct_no_zapret_mark,
                     }
                 },

@@ -315,10 +315,6 @@ class TunSessionRunner:
                         f'        oifname != "lo" oifname != "{tun_name}" meta mark and {hex(ZAPRET_FWMARK)} == 0 tcp dport {{{ZAPRET_TCP_PORTS}}} ct original packets 1-6 queue num {ZAPRET_QNUM} bypass\n'
                         f'        oifname != "lo" oifname != "{tun_name}" meta mark and {hex(ZAPRET_FWMARK)} == 0 udp dport {{{ZAPRET_UDP_PORTS}}} ct original packets 1-6 queue num {ZAPRET_QNUM} bypass\n'
                         "    }\n"
-                        "    chain pre_queue {\n"
-                        "        type filter hook prerouting priority filter; policy accept;\n"
-                        f'        iifname != "lo" iifname != "{tun_name}" meta mark and {hex(ZAPRET_FWMARK)} == 0 tcp sport {{{ZAPRET_TCP_PORTS}}} ct reply packets 1-3 queue num {ZAPRET_QNUM} bypass\n'
-                        "    }\n"
                     )
                 for expr in (
                     f'oifname "{tun_name}" meta mark set meta mark | {hex(ZAPRET_FWMARK)}',
@@ -380,17 +376,6 @@ class TunSessionRunner:
                                     "!", "-d", loop_cidr,
                                     "-p", "udp", "-m", "multiport", "--dports", ipt_udp,
                                     "-m", "connbytes", "--connbytes-dir=original", "--connbytes-mode=packets", "--connbytes", "1:6",
-                                    "-m", "mark", "!", "--mark", mark_masked,
-                                    "-j", "NFQUEUE", "--queue-num", str(ZAPRET_QNUM), "--queue-bypass",
-                                ],
-                            ),
-                            (
-                                "PREROUTING",
-                                [
-                                    "!", "-i", tun_name,
-                                    "!", "-s", loop_cidr,
-                                    "-p", "tcp", "-m", "multiport", "--sports", ipt_tcp,
-                                    "-m", "connbytes", "--connbytes-dir=reply", "--connbytes-mode=packets", "--connbytes", "1:3",
                                     "-m", "mark", "!", "--mark", mark_masked,
                                     "-j", "NFQUEUE", "--queue-num", str(ZAPRET_QNUM), "--queue-bypass",
                                 ],

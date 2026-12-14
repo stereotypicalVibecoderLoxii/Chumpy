@@ -168,7 +168,7 @@ def test_h2_http_transport_maps_to_xhttp_stream_one_and_passes_xray(tmp_path):
 
         direct_ob = next(o for o in cfg["outbounds"] if o["tag"] == "direct")
         assert "domainStrategy" not in direct_ob.get("settings", {})
-        assert direct_ob["streamSettings"]["sockopt"]["domainStrategy"] == "UseIP"
+        assert direct_ob["streamSettings"]["sockopt"]["domainStrategy"] == "UseIPv4"
 
         if xray_bin.is_file():
             import subprocess
