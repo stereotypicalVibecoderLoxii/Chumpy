@@ -253,7 +253,7 @@ class TunnelController:
                 effective_zapret = bool(conn.zapret_compat or conn.zapret_apps)
                 can_mark = needs_tun or os.geteuid() == 0
                 zapret_mark = ZAPRET_FWMARK if (effective_zapret and can_mark) else 0
-                direct_no_zapret_mark = ZAPRET_FWMARK if (conn.direct_apps and can_mark) else 0
+                direct_no_zapret_mark = ZAPRET_FWMARK if (effective_zapret and conn.direct_apps and can_mark) else 0
                 nfqws_bin: str | None = None
                 if needs_tun and effective_zapret:
                     try:

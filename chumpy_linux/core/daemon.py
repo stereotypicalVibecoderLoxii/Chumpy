@@ -7,6 +7,7 @@ import ipaddress
 import json
 import os
 import re
+import shlex
 import shutil
 import signal
 import socket
@@ -30,6 +31,10 @@ from .zapret_engine import (
 )
 
 _TUN_NAME_RE = re.compile(r"^[A-Za-z0-9_.-]{1,15}$")
+ZAPRET_RT_TABLE = 221
+ZAPRET_RULE_PRIO = 1000
+_IGNORED_IP_ROUTE_FLAGS = frozenset({"linkdown", "dead", "pervasive"})
+_IGNORED_IP_ROUTE_TYPES = frozenset({"unreachable", "prohibit", "blackhole", "throw"})
 
 
 def _trusted_xray_candidates() -> list[Path]:
@@ -75,6 +80,8 @@ class TunSessionRunner:
         self._dns_applied = False
         self._zapret_nft_applied = False
         self._zapret_ipt_rules: list[tuple[str, str, list[str]]] = []
+        self._zapret_ip_rules: list[tuple[str, str]] = []
+        self._zapret_runtime_dir: Path | None = None
         self._session_seq = 0
         self.logs = LogRing()
         self.last_error: str | None = None
@@ -234,6 +241,25 @@ class TunSessionRunner:
                 pass
         self._dns_applied = False
 
+    def _prepare_runtime_zapret_assets(self, src_dir: Path) -> Path:
+        """Stage Zapret lists/bins in a world-readable temp dir so nobody-dropped nfqws can read them."""
+        runtime_dir = Path(tempfile.mkdtemp(prefix="chumpy-zapret-"))
+        os.chmod(runtime_dir, 0o755)
+        if src_dir.is_dir():
+            for entry in src_dir.iterdir():
+                if entry.is_file():
+                    dst = runtime_dir / entry.name
+                    shutil.copyfile(entry, dst)
+                    os.chmod(dst, 0o644)
+        self._zapret_runtime_dir = runtime_dir
+        return runtime_dir
+
+    def _cleanup_runtime_zapret_assets(self) -> None:
+        runtime_dir = self._zapret_runtime_dir
+        self._zapret_runtime_dir = None
+        if runtime_dir is not None:
+            shutil.rmtree(runtime_dir, ignore_errors=True)
+
     def _start_builtin_nfqws(
         self,
         *,
@@ -250,15 +276,16 @@ class TunSessionRunner:
             return False
 
         zapret_assets = Path(assets_dir) if assets_dir else bundled_zapret_assets_dir()
-        cmd = [
-            str(nfqws_bin),
-            *build_nfqws_args(zapret_assets, strategy, qnum=ZAPRET_QNUM, fwmark=ZAPRET_FWMARK),
-        ]
         with self._lock:
             if self._session_seq != seq:
                 return False
             self._stop_builtin_nfqws()
             try:
+                staged_assets = self._prepare_runtime_zapret_assets(zapret_assets)
+                cmd = [
+                    str(nfqws_bin),
+                    *build_nfqws_args(staged_assets, strategy, qnum=ZAPRET_QNUM, fwmark=ZAPRET_FWMARK),
+                ]
                 proc = subprocess.Popen(
                     cmd,
                     stdout=subprocess.PIPE,
@@ -267,6 +294,7 @@ class TunSessionRunner:
                     bufsize=1,
                 )
             except Exception as exc:
+                self._cleanup_runtime_zapret_assets()
                 self.logs.append(f"[chumpyd] Failed to launch built-in nfqws: {exc}")
                 return False
             self._nfqws_proc = proc
@@ -279,6 +307,7 @@ class TunSessionRunner:
             if proc.poll() is not None:
                 self.logs.append(f"[chumpyd] Built-in nfqws exited early with code {proc.returncode}")
                 self._nfqws_proc = None
+                self._cleanup_runtime_zapret_assets()
                 return False
             self.logs.append(f"[chumpyd] Built-in Zapret (nfqws) started: strategy={strategy}, qnum={ZAPRET_QNUM}")
             return True
@@ -294,17 +323,124 @@ class TunSessionRunner:
                 except subprocess.TimeoutExpired:
                     proc.kill()
                     proc.wait(timeout=1.5)
+            self._cleanup_runtime_zapret_assets()
+
+    def _install_zapret_policy_routing(self, tun_name: str) -> None:
+        """Route fwmark 0x40000000 packets (nfqws raw packets & marked bypasses) via physical table 221."""
+        ip_bin = shutil.which("ip")
+        if not ip_bin:
+            return
+        self._clear_zapret_policy_routing()
+        mark_masked = f"{hex(ZAPRET_FWMARK)}/{hex(ZAPRET_FWMARK)}"
+        for family in ("-4", "-6"):
+            try:
+                res = subprocess.run(
+                    [ip_bin, family, "route", "show", "table", "main"],
+                    capture_output=True,
+                    text=True,
+                    timeout=3.0,
+                )
+                if res.returncode != 0:
+                    continue
+            except Exception:
+                continue
+
+            added = 0
+            for raw_line in (res.stdout or "").splitlines():
+                line = raw_line.strip()
+                if not line:
+                    continue
+                try:
+                    tokens = shlex.split(line)
+                except ValueError:
+                    continue
+                if not tokens or tokens[0] in _IGNORED_IP_ROUTE_TYPES:
+                    continue
+                if any(tokens[i] == "dev" and i + 1 < len(tokens) and tokens[i + 1] == tun_name for i in range(len(tokens))):
+                    continue
+                filtered = [t for t in tokens if t not in _IGNORED_IP_ROUTE_FLAGS]
+                if not filtered:
+                    continue
+                try:
+                    rep = subprocess.run(
+                        [ip_bin, family, "route", "replace", *filtered, "table", str(ZAPRET_RT_TABLE)],
+                        capture_output=True,
+                        text=True,
+                        timeout=3.0,
+                    )
+                    if rep.returncode == 0:
+                        added += 1
+                except Exception:
+                    pass
+
+            if added > 0:
+                try:
+                    rule_res = subprocess.run(
+                        [
+                            ip_bin,
+                            family,
+                            "rule",
+                            "add",
+                            "fwmark",
+                            mark_masked,
+                            "lookup",
+                            str(ZAPRET_RT_TABLE),
+                            "priority",
+                            str(ZAPRET_RULE_PRIO),
+                        ],
+                        capture_output=True,
+                        text=True,
+                        timeout=3.0,
+                    )
+                    if rule_res.returncode == 0:
+                        self._zapret_ip_rules.append((family, mark_masked))
+                    else:
+                        err = (rule_res.stderr or "").strip()
+                        self.logs.append(f"[chumpyd] Zapret policy rule ({family}) failed: {err}")
+                except Exception as exc:
+                    self.logs.append(f"[chumpyd] Zapret policy rule ({family}) error: {exc}")
+
+    def _clear_zapret_policy_routing(self) -> None:
+        ip_bin = shutil.which("ip")
+        if not ip_bin:
+            self._zapret_ip_rules = []
+            return
+        mark_masked = f"{hex(ZAPRET_FWMARK)}/{hex(ZAPRET_FWMARK)}"
+        families = {fam for fam, _ in self._zapret_ip_rules} or {"-4", "-6"}
+        for family in families:
+            for _ in range(4):
+                try:
+                    res = subprocess.run(
+                        [ip_bin, family, "rule", "del", "fwmark", mark_masked, "lookup", str(ZAPRET_RT_TABLE)],
+                        capture_output=True,
+                        text=True,
+                        timeout=2.0,
+                    )
+                    if res.returncode != 0:
+                        break
+                except Exception:
+                    break
+            try:
+                subprocess.run(
+                    [ip_bin, family, "route", "flush", "table", str(ZAPRET_RT_TABLE)],
+                    capture_output=True,
+                    timeout=2.0,
+                )
+            except Exception:
+                pass
+        self._zapret_ip_rules = []
 
     def _apply_zapret_bypass(
         self, tun_name: str, *, queue_active: bool = False, seq: int | None = None
     ) -> None:
-        """Install isolated nftables/iptables rules: mark TUN traffic 0x40000000 and queue direct traffic to built-in nfqws."""
+        """Install isolated nftables/iptables rules and policy table 221 for Zapret fwmark 0x40000000."""
         if not _TUN_NAME_RE.fullmatch(tun_name):
             return
         with self._lock:
             if seq is not None and self._session_seq != seq:
                 return
             self._clear_zapret_bypass()
+            self._install_zapret_policy_routing(tun_name)
             nft = shutil.which("nft")
             if nft:
                 queue_chains = ""
@@ -399,6 +535,7 @@ class TunSessionRunner:
 
     def _clear_zapret_bypass(self) -> None:
         with self._lock:
+            self._clear_zapret_policy_routing()
             nft = shutil.which("nft")
             if nft and self._zapret_nft_applied:
                 try:
@@ -469,7 +606,8 @@ class TunSessionRunner:
 
 def serve_daemon(socket_path: Path, uid: int | None = None, oneshot: bool = False) -> int:
     runner = TunSessionRunner()
-    # Clean up any leftover Zapret bypass table from an abrupt SIGKILL daemon restart.
+    # Clean up any leftover Zapret bypass table and policy routing from an abrupt SIGKILL daemon restart.
+    runner._clear_zapret_policy_routing()
     nft = shutil.which("nft")
     if nft:
         try:

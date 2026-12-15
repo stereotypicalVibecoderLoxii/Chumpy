@@ -458,5 +458,75 @@ def test_custom_block_precedes_split_apps():
     assert block_idx < app_idx
 
 
+def test_daemon_zapret_stages_runtime_assets_and_policy_routing(monkeypatch):
+    import stat
+    import subprocess
+    from chumpy_linux.core.daemon import TunSessionRunner
+    from chumpy_linux.core.zapret_engine import build_nfqws_args, bundled_zapret_assets_dir, resolve_nfqws_binary
+
+    runner = TunSessionRunner()
+    staged = runner._prepare_runtime_zapret_assets(bundled_zapret_assets_dir())
+    try:
+        assert staged.is_dir()
+        assert stat.S_IMODE(staged.stat().st_mode) == 0o755
+        list_google = staged / "list-google.txt"
+        assert list_google.is_file()
+        assert stat.S_IMODE(list_google.stat().st_mode) == 0o644
+        try:
+            nfqws_bin = resolve_nfqws_binary()
+        except FileNotFoundError:
+            nfqws_bin = None
+        if nfqws_bin is not None:
+            dry = subprocess.run(
+                [str(nfqws_bin), "--dry-run", *build_nfqws_args(staged, "general_alt9")],
+                capture_output=True,
+                text=True,
+                timeout=5.0,
+            )
+            assert dry.returncode == 0, dry.stdout + dry.stderr
+    finally:
+        runner._cleanup_runtime_zapret_assets()
+    assert not staged.exists()
+
+    ip_calls: list[list[str]] = []
+
+    class _IpRes:
+        def __init__(self, rc: int = 0, stdout: str = ""):
+            self.returncode = rc
+            self.stdout = stdout
+            self.stderr = ""
+
+    def fake_ip_run(cmd, **kwargs):
+        ip_calls.append(list(cmd))
+        if cmd[1:5] == ["-4", "route", "show", "table"]:
+            return _IpRes(
+                0,
+                "default via 192.168.1.1 dev wlan0 proto dhcp src 192.168.1.107 metric 600 linkdown\n"
+                "1.0.0.0/8 dev chumpy0 metric 1\n"
+                "192.168.1.0/24 dev wlan0 proto kernel scope link src 192.168.1.107 metric 600\n",
+            )
+        if cmd[1:5] == ["-6", "route", "show", "table"]:
+            return _IpRes(0, "fe80::/64 dev wlan0 proto kernel metric 1024 pref medium\n")
+        if cmd[2:4] == ["rule", "del"]:
+            return _IpRes(2, "")
+        return _IpRes(0, "")
+
+    monkeypatch.setattr("chumpy_linux.core.daemon.shutil.which", lambda name: "/usr/bin/ip" if name == "ip" else None)
+    monkeypatch.setattr("chumpy_linux.core.daemon.subprocess.run", fake_ip_run)
+
+    runner._install_zapret_policy_routing("chumpy0")
+    replaces = [c for c in ip_calls if len(c) > 3 and c[2:4] == ["route", "replace"]]
+    assert len(replaces) == 3
+    assert all("chumpy0" not in c and "linkdown" not in c for c in replaces)
+    assert any(c[-2:] == ["table", "221"] and "wlan0" in c for c in replaces)
+    assert any(c[:6] == ["/usr/bin/ip", "-4", "rule", "add", "fwmark", "0x40000000/0x40000000"] for c in ip_calls)
+
+    ip_calls.clear()
+    runner._clear_zapret_policy_routing()
+    assert any(c[:5] == ["/usr/bin/ip", "-4", "rule", "del", "fwmark"] for c in ip_calls)
+    assert any(c == ["/usr/bin/ip", "-4", "route", "flush", "table", "221"] for c in ip_calls)
+    assert not runner._zapret_ip_rules
+
+
 
 
